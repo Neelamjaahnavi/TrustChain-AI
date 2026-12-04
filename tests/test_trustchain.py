@@ -96,14 +96,16 @@ def test_truth_weighted_loso_and_three_way_taxonomy():
     tracker.update_truthfulness("stated_income", corroborated=False, weight=2.0)
 
     app = _sample_app()
-    app["sources"]["credit_bureau"]["credit_score"] = 665
-    app["sources"]["bank_statement"]["verified_income"] = 70000.0
-    app["sources"]["bank_statement"]["annual_debt"] = 25200.0
+    app["sources"]["credit_bureau"]["credit_score"] = 640
+    app["sources"]["bank_statement"]["verified_income"] = 95000.0
+    app["sources"]["bank_statement"]["annual_debt"] = 38000.0  # DTI = 40%
     app["sources"]["employer_letter"]["employment_years"] = 3.0
-    app["sources"]["stated_income"]["declared_income"] = 85000.0  # +21.4% moderate inflation
+    app["sources"]["stated_income"]["declared_income"] = 108000.0  # +13.7% sub-threshold inflation
 
     engine = TrustChainEngine(tracker=tracker)
     trace = engine.decide(app, tracker.reliability)
+    assert trace.decision == "APPROVE"
+
     attr = tracker.compute_attribution(trace, actual_outcome="defaulted")
     assert attr is not None
     assert attr["error_category"] == "DATA_CORRUPTION"
