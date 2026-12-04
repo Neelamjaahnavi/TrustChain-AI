@@ -1,8 +1,6 @@
 # TrustChain AI — Self-Auditing AI Decision Engine (SNH-AI-05)
 
-**TrustChain AI** is a glass-box loan underwriting and decision engine that audits its own reasoning, enforces deterministic compliance gates, detects cross-source conflicts, and learns source trustworthiness from post-decision real-world outcomes.
-
-Instead of outputting an opaque `APPROVE` or `REJECT`, every decision produces a machine-readable `DecisionTrace` JSON artifact, a provenance-linked Evidence Graph, and post-outcome root-cause error attribution.
+**TrustChain AI** is a self-auditing loan underwriting engine that produces tamper-evident, hash-chained decision traces, detects cross-source contradictions, enforces deterministic policy gates, calibrates default probabilities from outcomes, and attributes errors using counterfactual Leave-One-Source-Out (LOSO) analysis.
 
 ---
 
@@ -12,61 +10,58 @@ Instead of outputting an opaque `APPROVE` or `REJECT`, every decision produces a
 Raw Loan Application
         │
         ▼
-┌───────────────────┐
-│  1. PII Redaction │  ──► Scrubs names, SSNs, and emails before scoring
-└─────────┬─────────┘
-          ▼
-┌───────────────────┐
-│ 2. Evidence &     │  ──► Normalizes signals [-1, +1], flags >20% income conflicts
-│    Conflict Check │      & detects missing mandatory documents
-└─────────┬─────────┘
-          ▼
-┌───────────────────┐
-│ 3. Evidence Graph │  ──► Directed provenance graph (Source ─► Evidence ─► Decision)
-│    & Policy Gates │      Hard rules: DTI > 50% → REJECT; Conflict/Missing → REFER
-└─────────┬─────────┘
-          ▼
-┌───────────────────┐
-│ 4. Bayesian Risk  │  ──► Reliability-weighted risk score + margin/conflict confidence
-│    & Audit Trace  │      Outputs signed JSON DecisionTrace
-└─────────┬─────────┘
-          │  (Delayed Real-World Outcome: Repaid vs. Defaulted)
-          ▼
-┌───────────────────┐
-│ 5. Outcome Loop & │  ──► Updates per-source Beta(α, β) reliability weights
-│ Error Attribution │      Ranks primary culprit behind false approvals/rejections
-└───────────────────┘
+┌───────────────────────────┐
+│ 1. Zero-Trust PII Shield  │ ──► Scrubs names, SSNs, emails & ground-truth keys
+└─────────────┬─────────────┘
+              ▼
+┌───────────────────────────┐
+│ 2. Provenance & Conflict  │ ──► Attaches doc_id + SHA-256 doc_hash; flags >20%
+│    Extraction             │     discrepancies between stated & bank income
+└─────────────┬─────────────┘
+              ▼
+┌───────────────────────────┐
+│ 3. Evidence Graph &       │ ──► Directed NetworkX provenance graph (case-scoped IDs)
+│    Deterministic Policies │     Hard rules: DTI > 50% → REJECT; Conflict/Missing → REFER
+└─────────────┬─────────────┘
+              ▼
+┌───────────────────────────┐
+│ 4. Bayesian Risk, Platt   │ ──► Source-normalized risk score + Platt-calibrated
+│    Calibrator & SHA-256   │     P(default) & confidence → append-only audit_log.jsonl
+└─────────────┬─────────────┘
+              │  (Delayed Real-World Outcomes: Auto-Decided + REFER Review Queue)
+              ▼
+┌───────────────────────────┐
+│ 5. Likelihood Feedback &  │ ──► Log-likelihood Beta(α, β) updates + online logistic
+│    Counterfactual LOSO    │     recalibration + Leave-One-Source-Out attribution
+└───────────────────────────┘
 ```
 
 ---
 
-## Key Capabilities
+## Core Engineering Upgrades
 
-* **Zero-Trust PII Shield (`core/redaction.py`):** Strips sensitive applicant identifiers (`applicant_name`, `ssn`, `email`) and ground-truth labels before any downstream scoring or graph generation.
-* **Cross-Source Contradiction & Gap Detection (`core/evidence.py`):** Evaluates four independent evidence streams (`credit_bureau`, `bank_statement`, `employer_letter`, `stated_income`), flagging discrepancies exceeding 20% between declared and bank-verified income.
-* **Deterministic Policy Overrides (`core/policy.py`):** Enforces hard compliance rules (`MAX_DTI_50_PCT`, `MANDATORY_DOCS_PRESENT`, `NO_UNRESOLVED_MAJOR_CONFLICTS`) independently of model weights.
-* **Bayesian Source Reliability Learning (`core/feedback.py`):** Models each source's trustworthiness with a `Beta(α, β)` distribution initialized at `Beta(1, 1) = 0.50`, dynamically down-weighting noisy self-reported income as real outcomes arrive.
-* **Post-Outcome Error Attribution:** When a decision proves wrong (`FALSE_APPROVE` or `FALSE_REJECT`), the engine ranks sources by their directional contribution toward the error and logs the primary culprit in the audit trace.
+* **Tamper-Evident Hash-Chained Audit Log (`core/schemas.py`, `core/audit_log.py`):** Every `DecisionTrace` computes a canonical SHA-256 `trace_hash` linked to `prev_hash` (`GENESIS` $\rightarrow$ `hash_1` $\rightarrow$ `hash_2`) and persists to an append-only `audit_log.jsonl` with chain integrity verification.
+* **Document Provenance & Graph Integrity (`core/evidence.py`, `core/graph.py`):** Every `Evidence` item tracks `doc_id`, `doc_hash`, and `version`, keyed by case-scoped node IDs so cross-source `conflicts_with` edges attach directly between `ev_declared_income` and `ev_verified_income`.
+* **Likelihood-Ratio Source Reliability (`core/feedback.py`):** Updates per-source `Beta(α, β)` trust parameters using log-likelihood ratios proportional to signal strength rather than binary sign matching, visibly separating reliable bureaus/bank statements from noisy self-reported income.
+* **Platt-Calibrated Confidence & Probability (`core/feedback.py`, `core/engine.py`):** Fits an online logistic calibrator on observed outcomes (`repaid` vs. `defaulted`) using risk score, conflict flags, discrepancy magnitude, and missingness—storing both `p_default_predicted` and `reliability_snapshot` in every trace.
+* **Counterfactual Leave-One-Source-Out (LOSO) Attribution:** When an approval or rejection proves wrong, the engine re-scores the application omitting each source in turn to measure the exact corrective risk shift and whether removing that source flips the decision.
+* **Delayed `REFER` Resolution Queue (`app.py`):** Queues policy-referred applications for delayed human outcome resolution so reliability updates avoid selection bias from learning only on easy cases.
 
 ---
 
-## Benchmark Evaluation (`eval/run_eval.py`)
+## 20-Seed Out-of-Sample Benchmark (`eval/run_eval.py`)
 
-Evaluated across **300 streaming synthetic loan applications** (`seed=42`) where `stated_income` is frequently inflated on high-risk applicants:
+Evaluated across **20 random seeds** (`150` warmup applications + `150` out-of-sample holdout applications per seed) on **matched coverage** (identical non-REFER evaluation subset across all three systems, with delayed human resolution of warmup/test `REFER` cases):
 
-| System Configuration | Auto-Decided Cases | Decision Accuracy (↑) | Brier Score (↓) | Calibration Error / ECE (↓) |
-| :--- | :---: | :---: | :---: | :---: |
-| **1. Baseline** (Equal Weights, No Audit) | 300 | ~73.0% | ~0.195 | ~0.095 |
-| **2. TrustChain** (Audit & Policy Gates Only) | ~180 | ~81.5% | ~0.152 | ~0.072 |
-| **3. TrustChain** (Audit + Live Bayesian Feedback) | ~180 | **~83.5%** | **~0.141** | **~0.064** |
+<!-- BENCHMARK_TABLE_START -->
+Run `python -m eval.run_eval` to populate the exact 20-seed benchmark table.
+<!-- BENCHMARK_TABLE_END -->
 
-*(Run `python -m eval.run_eval` to reproduce the exact metrics table and regenerate `reliability_curves.png`.)*
-
-![Bayesian Source Reliability Curves](reliability_curves.png)
+![Mean Learned Source Reliability Across 20 Seeds](reliability_curves.png)
 
 ### Honest Limitations & Failure Modes
-* **Sub-Threshold Inflation:** Income exaggerations under the 20% conflict threshold (`15%–19%`) bypass the `NO_UNRESOLVED_MAJOR_CONFLICTS` policy gate until Bayesian feedback down-weights `stated_income` over multiple observed defaults.
-* **Cold-Start Priors:** During the first 15–20 applications, all four sources share equal `Beta(1, 1)` priors before sufficient outcomes accumulate to separate reliable bureaus from noisy self-reports.
+* **Sub-Threshold Inflation Before Warmup:** Income exaggerations below the `20%` policy threshold (`16%–19%`) are not caught by `NO_UNRESOLVED_MAJOR_CONFLICTS` during cold start and require ~25–40 resolved outcomes before likelihood updates down-weight `stated_income`.
+* **Synthetic Independence Assumption:** In the simulator, source corruptions are generated conditionally on latent default risk; real-world underwriting can exhibit correlated fraud across employer letters and bank statements.
 
 ---
 
@@ -74,22 +69,23 @@ Evaluated across **300 streaming synthetic loan applications** (`seed=42`) where
 
 ```text
 TrustChain-AI/
-├── app.py                   # Interactive Streamlit glass-box audit console
-├── requirements.txt         # Pinned Python dependencies
-├── reliability_curves.png   # Generated Bayesian trust trajectory chart
+├── app.py                   # Streamlit glass-box audit console & REFER review queue
+├── requirements.txt         # Clean UTF-8 pinned dependencies
+├── reliability_curves.png   # 20-seed posterior reliability trajectory chart
 ├── core/
-│   ├── schemas.py           # Pydantic Evidence & DecisionTrace contracts
+│   ├── schemas.py           # Pydantic Evidence & SHA-256 DecisionTrace models
+│   ├── audit_log.py         # Append-only hash-chained JSONL log & verifier
 │   ├── redaction.py         # PII scrubbing & ground-truth isolation
-│   ├── evidence.py          # Signal normalization & conflict/missing checks
-│   ├── policy.py            # Hard deterministic compliance rules
-│   ├── graph.py             # NetworkX provenance & conflict graph builder
-│   ├── engine.py            # Reliability-weighted scoring & confidence engine
-│   ├── feedback.py          # Beta(α, β) reliability tracker & error attribution
-│   └── explain.py           # Deterministic audit summary + optional Gemini hook
+│   ├── evidence.py          # Document hashing, signal normalization & conflict checks
+│   ├── policy.py            # Deterministic compliance rules
+│   ├── graph.py             # Case-scoped NetworkX provenance & conflict graph
+│   ├── engine.py            # Source-normalized scoring, Platt probability & confidence
+│   ├── feedback.py          # Likelihood Beta tracker, calibrator & LOSO attribution
+│   └── explain.py           # Deterministic summary + optional Gemini API hook
 ├── data/
-│   └── simulator.py         # Synthetic applicant generator with latent default risk
+│   └── simulator.py         # Synthetic applicant generator with clean corruption labels
 ├── eval/
-│   └── run_eval.py          # 3-way benchmark & calibration evaluation script
+│   └── run_eval.py          # 20-seed matched-coverage out-of-sample benchmark
 └── tests/
     └── test_trustchain.py   # PyTest verification suite (7 tests)
 ```
@@ -116,7 +112,7 @@ pip install -r requirements.txt
 # 4. Run automated tests
 pytest -v
 
-# 5. Run the 300-case benchmark & generate reliability curves
+# 5. Run the 20-seed benchmark & regenerate reliability_curves.png
 python -m eval.run_eval
 
 # 6. Launch the interactive audit dashboard
