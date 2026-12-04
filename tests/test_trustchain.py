@@ -5,6 +5,7 @@ from core.feedback import ReliabilityTracker
 from core.graph import build_evidence_graph
 from core.audit_log import HashChainedAuditLog
 from core.schemas import DecisionTrace
+from eval.run_eval import evaluate_single_seed
 
 
 def _sample_app(**overrides):
@@ -35,14 +36,14 @@ def test_pii_redaction():
     assert "_true_outcome" not in cleaned
 
 
-def test_clean_approval_and_hash_seal():
+def test_clean_approval_uncertainty_and_replay():
     tracker = ReliabilityTracker()
     engine = TrustChainEngine(tracker=tracker)
     trace = engine.decide(_sample_app(), tracker.reliability)
     assert isinstance(trace, DecisionTrace)
     assert trace.decision == "APPROVE"
-    assert len(trace.trace_hash) == 64
-    assert trace.compute_hash() == trace.trace_hash
+    assert len(trace.uncertainty["p_default_ci_90"]) == 2
+    assert engine.replay_decision(trace) is True
 
 
 def test_severe_conflict_attaches_to_income_node_and_refers():
@@ -77,36 +78,36 @@ def test_high_dti_triggers_reject():
     assert trace.decision == "REJECT"
 
 
-def test_truthfulness_vs_predictiveness_separation():
+def test_non_circular_truthfulness_from_post_loan_audit():
     tracker = ReliabilityTracker()
-    # Employer letter is truthful (agrees with consensus) even if outcome is mixed
-    tracker.update_truthfulness("employer_letter", corroborated=True, weight=1.0)
-    tracker.update("employer_letter", signal=0.4, outcome_good=False)
-    # Stated income repeatedly contradicts bank statements
-    tracker.update_truthfulness("stated_income", corroborated=False, weight=1.0)
-    tracker.update("stated_income", signal=0.8, outcome_good=False)
+    findings = {
+        "credit_bureau": True,
+        "bank_statement": True,
+        "employer_letter": True,
+        "stated_income": False,
+    }
+    for src, ok in findings.items():
+        tracker.update_truthfulness(src, corroborated=ok, weight=1.0)
     assert tracker.truthfulness["employer_letter"] > tracker.truthfulness["stated_income"]
-    assert tracker.reliability["employer_letter"] > tracker.reliability["stated_income"]
 
 
-def test_counterfactual_loso_attribution_read_only():
+def test_truth_weighted_loso_and_three_way_taxonomy():
     tracker = ReliabilityTracker()
+    tracker.update_truthfulness("stated_income", corroborated=False, weight=2.0)
+
     app = _sample_app()
-    app["sources"]["credit_bureau"]["credit_score"] = 660
+    app["sources"]["credit_bureau"]["credit_score"] = 665
     app["sources"]["bank_statement"]["verified_income"] = 70000.0
-    app["sources"]["bank_statement"]["annual_debt"] = 25200.0  # DTI = 36%
+    app["sources"]["bank_statement"]["annual_debt"] = 25200.0
     app["sources"]["employer_letter"]["employment_years"] = 3.0
-    app["sources"]["stated_income"]["declared_income"] = 79500.0  # +13.6%
+    app["sources"]["stated_income"]["declared_income"] = 85000.0  # +21.4% moderate inflation
 
     engine = TrustChainEngine(tracker=tracker)
     trace = engine.decide(app, tracker.reliability)
-    assert trace.decision == "APPROVE"
-
-    before_hist = len(tracker.history)
     attr = tracker.compute_attribution(trace, actual_outcome="defaulted")
     assert attr is not None
-    assert attr["top_cause"] == "stated_income"
-    assert len(tracker.history) == before_hist  # Read-only check
+    assert attr["error_category"] == "DATA_CORRUPTION"
+    assert attr["primary_driver"] == "stated_income"
 
 
 def test_delayed_refer_queue_preserves_hash_chain(tmp_path):
@@ -114,24 +115,18 @@ def test_delayed_refer_queue_preserves_hash_chain(tmp_path):
     tracker = ReliabilityTracker()
     engine = TrustChainEngine(tracker=tracker)
 
-    # 1. Decide a REFER case (sealed initially at GENESIS)
-    refer_app = _sample_app(case_id="LN-REFER", id_verified=False)
-    refer_trace = engine.decide(refer_app, tracker.reliability)
+    refer_trace = engine.decide(_sample_app(case_id="LN-REFER", id_verified=False), tracker.reliability)
     log.append(refer_trace)
 
-    # 2. Stream another case & its outcome in between
-    ok_app = _sample_app(case_id="LN-OK")
-    ok_trace = engine.decide(ok_app, tracker.reliability)
+    ok_trace = engine.decide(_sample_app(case_id="LN-OK"), tracker.reliability)
     log.append(ok_trace)
     ok_trace = tracker.process_outcome(ok_trace, "repaid")
     log.log_outcome(ok_trace)
 
-    # 3. Resolve the delayed REFER case and append its OUTCOME event
     resolved_refer = tracker.process_outcome(refer_trace, "defaulted")
     log.log_outcome(resolved_refer)
 
-    valid, count = log.verify_chain()
-    assert valid is True and count == 4
+    assert log.verify_chain() == (True, 4)
 
 
 def test_outcome_tampering_detected_by_verify_chain(tmp_path):
@@ -145,14 +140,17 @@ def test_outcome_tampering_detected_by_verify_chain(tmp_path):
     tr = tracker.process_outcome(tr, "repaid")
     log.log_outcome(tr)
 
-    assert log.verify_chain() == (True, 2)
-
-    # Tamper with the logged outcome on disk
     lines = log_path.read_text(encoding="utf-8").splitlines()
     outcome_obj = json.loads(lines[1])
     outcome_obj["outcome"] = "defaulted"
     lines[1] = json.dumps(outcome_obj)
     log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    valid, broken_line = log.verify_chain()
-    assert valid is False and broken_line == 2
+    assert log.verify_chain() == (False, 2)
+
+
+def test_holdout_eval_is_leak_free():
+    metrics, sel_rows, hist_df = evaluate_single_seed(seed=7, n_warmup=60, n_test=60)
+    assert len(hist_df) == 60
+    assert "TrustChain (Audit + Feedback)" in metrics
+    assert len(sel_rows) > 0

@@ -112,14 +112,12 @@ def find_preset_case(kind: str) -> str:
             return c["case_id"]
         if kind == "reject" and tr.decision == "REJECT":
             return c["case_id"]
-        if kind == "missing" and len(tr.missing_info) > 0:
-            return c["case_id"]
     return st.session_state.cases[0]["case_id"]
 
 
 with st.sidebar:
     st.markdown("### 🛡️ Live Source Reliability")
-    st.caption("Tracks Truthfulness (corroboration) + Predictiveness (outcome likelihood) separately.")
+    st.caption("Non-circular Truthfulness (post-loan audits) + Outcome Predictiveness.")
 
     source_labels = {
         "credit_bureau": "Credit Bureau",
@@ -132,11 +130,7 @@ with st.sidebar:
         val = tracker.reliability[src]
         t_val = tracker.truthfulness[src]
         p_val = tracker.predictiveness[src]
-        st.metric(
-            label=label,
-            value=f"{val:.3f}",
-            delta=f"Truth: {t_val:.2f} | Pred: {p_val:.2f}",
-        )
+        st.metric(label=label, value=f"{val:.3f}", delta=f"Truth: {t_val:.2f} | Pred: {p_val:.2f}")
         st.progress(float(np.clip(val, 0.0, 1.0)))
 
     st.divider()
@@ -156,11 +150,11 @@ with st.sidebar:
 st.markdown(
     """
     <div class="hero-card">
-        <div class="hero-badge">SNH-AI-05 • SELF-AUDITING AI DECISION ENGINE</div>
+        <div class="hero-badge">SNH-AI-05 • SELECTIVE PREDICTION &amp; SELF-AUDITING ENGINE</div>
         <h1 class="hero-title">TrustChain AI — Glass-Box Loan Underwriting</h1>
         <p class="hero-sub">
-            PII Redaction → Provenance &amp; Graded Conflict Scoring → Policy Gates →
-            Tamper-Evident Dual-Event Hash Chain &amp; Counterfactual LOSO Attribution
+            Evidence → Reasoning → 90% Uncertainty Interval → Graded Conflicts → Policy Gates →
+            Hash-Chained Dual Events &amp; 3-Way Counterfactual Error Taxonomy
         </p>
     </div>
     """,
@@ -169,8 +163,8 @@ st.markdown(
 
 tab1, tab2, tab3 = st.tabs([
     "🔍 1. Decision & Tamper-Evident Audit",
-    "📈 2. Live Feedback & Calibration Learning",
-    "🎯 3. Counterfactual Attribution & REFER Queue",
+    "📈 2. Selective Prediction & Reliability Learning",
+    "🎯 3. 3-Way Error Taxonomy & REFER Queue",
 ])
 
 with tab1:
@@ -186,12 +180,13 @@ with tab1:
         case = next(c for c in st.session_state.cases if c["case_id"] == selected_id)
 
         trace = engine.decide(case, tracker.reliability, prev_hash=audit_log.last_hash())
+        replay_verified = engine.replay_decision(trace)
 
         st.markdown(
             f"""
             <div class="privacy-strip">
-                🔒 <b>Zero-Trust PII Shield &amp; SHA-256 Seal:</b> PII scrubbed; trace sealed with
-                <code>{trace.trace_hash[:16]}...</code>
+                🔒 <b>Zero-Trust PII Shield &amp; Deterministic Replay:</b> Replay Verified =
+                <b>{replay_verified}</b> | SHA-256 = <code>{trace.trace_hash[:16]}...</code>
             </div>
             """,
             unsafe_allow_html=True,
@@ -199,6 +194,7 @@ with tab1:
 
         banner_cls = "banner-approve" if trace.decision == "APPROVE" else "banner-reject" if trace.decision == "REJECT" else "banner-refer"
         icon = "✅" if trace.decision == "APPROVE" else "🚫" if trace.decision == "REJECT" else "⚠️"
+        ci = trace.uncertainty["p_default_ci_90"]
         st.markdown(
             f"""
             <div class="decision-banner {banner_cls}">
@@ -207,7 +203,7 @@ with tab1:
                     <div style="font-size:1.55rem; font-weight:800;">{icon} {trace.decision}</div>
                 </div>
                 <div style="text-align:right;">
-                    <div style="font-size:0.85rem;">P(Default) Calibrated: <b>{trace.p_default_predicted:.1%}</b></div>
+                    <div style="font-size:0.85rem;">P(Default): <b>{trace.p_default_predicted:.1%}</b> (90% CI: {ci[0]:.0%}–{ci[1]:.0%})</div>
                     <div style="font-size:0.85rem;">Calibrated Confidence: <b>{trace.confidence:.1%}</b></div>
                 </div>
             </div>
@@ -216,6 +212,23 @@ with tab1:
         )
 
         st.markdown(summarize_trace(trace))
+
+        # Uncertainty & Flip Counterfactual Card
+        flip_info = trace.uncertainty["decision_flip_counterfactual"]
+        flip_txt = (
+            f"Removing <code>{flip_info['source']}</code> flips verdict to <b>{flip_info['counterfactual_decision']}</b>"
+            if flip_info["flippable_by_single_source"]
+            else "Robust: no single source removal flips verdict"
+        )
+        st.markdown(
+            f"""
+            <div class="audit-card">
+                <div style="font-weight:700; font-size:0.86rem; color:#38BDF8;">UNCERTAINTY &amp; SENSITIVITY COUNTERFACTUAL</div>
+                <div style="font-size:0.82rem; margin-top:0.25rem;">{flip_txt}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
         st.markdown("#### Deterministic Policy Gates")
         for chk in trace.policy_checks:
@@ -233,16 +246,6 @@ with tab1:
                 unsafe_allow_html=True,
             )
 
-        if trace.conflicts:
-            for c_item in trace.conflicts:
-                st.warning(
-                    f"**{c_item['severity']} Conflict ({c_item['discrepancy_pct']}% gap):** "
-                    f"Stated income `${c_item['values']['stated_income']:,.0f}` vs. "
-                    f"Bank statement `${c_item['values']['bank_statement']:,.0f}`"
-                )
-        if trace.missing_info:
-            st.error(f"**Missing Mandatory Evidence:** `{', '.join(trace.missing_info)}`")
-
         st.markdown("#### Post-Decision Outcome Feedback")
         already_resolved = selected_id in st.session_state.resolved_case_ids
         if st.button(
@@ -252,37 +255,29 @@ with tab1:
             disabled=already_resolved,
         ):
             audit_log.append(trace)
-            updated = tracker.process_outcome(trace, case["_true_outcome"])
+            updated = tracker.process_outcome(trace, case["_true_outcome"], audit_findings=case.get("_audit_findings"))
             audit_log.log_outcome(updated)
             st.session_state.resolved_case_ids.add(selected_id)
             st.session_state.traces.append(updated)
             st.rerun()
 
         existing = next((t for t in reversed(st.session_state.traces) if t.case_id == selected_id and t.outcome), None)
-        if existing:
-            if existing.outcome == "repaid":
-                st.success("Outcome Logged: **REPAID** — Chained `OUTCOME` event written to `audit_log.jsonl`.")
-            else:
-                st.error("Outcome Logged: **DEFAULTED** — Chained `OUTCOME` event written to `audit_log.jsonl`.")
-            if existing.error_attribution:
-                attr = existing.error_attribution
-                st.markdown(
-                    f"""
-                    <div class="audit-card" style="border-color:#EF4444; background:rgba(127,29,29,0.22);">
-                        <div style="color:#FCA5A5; font-weight:800; font-size:0.9rem;">
-                            🎯 COUNTERFACTUAL LOSO ATTRIBUTION ({attr['error_type']})
-                        </div>
-                        <div style="margin-top:0.35rem; font-size:0.88rem;">
-                            Primary Culprit: <code>{attr['top_cause']}</code>
-                            (<b>{attr['contribution']:.0%}</b> share | Decision Flipped Without Source: <b>{attr['decision_flipped_without_source']}</b>)
-                        </div>
-                        <div style="color:#94A3B8; font-size:0.78rem; margin-top:0.25rem;">
-                            Counterfactual Risk Shifts: {attr['source_deltas']}
-                        </div>
+        if existing and existing.error_attribution:
+            attr = existing.error_attribution
+            st.markdown(
+                f"""
+                <div class="audit-card" style="border-color:#EF4444; background:rgba(127,29,29,0.22);">
+                    <div style="color:#FCA5A5; font-weight:800; font-size:0.9rem;">
+                        🎯 3-WAY ATTRIBUTION: {attr['error_category']} ({attr['error_type']})
                     </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+                    <div style="margin-top:0.35rem; font-size:0.88rem;">
+                        Primary Driver: <code>{attr['primary_driver']}</code>
+                        (<b>{attr['contribution']:.0%}</b> blame share | Flipped Without Source: <b>{attr['decision_flipped_without_source']}</b>)
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
     with col_right:
         st.markdown("#### Evidence Provenance & Conflict Graph")
@@ -353,10 +348,10 @@ with tab1:
 
 
 with tab2:
-    st.markdown("#### Streaming Outcome Feedback & Bayesian Reliability Learning")
+    st.markdown("#### Streaming Outcome Feedback & Selective Prediction Accuracy")
     ctrl1, ctrl2, ctrl3 = st.columns([2, 1, 1])
     with ctrl1:
-        n_run = st.slider("Batch size to stream", min_value=10, max_value=150, value=60, step=10)
+        n_run = st.slider("Batch size to stream", min_value=10, max_value=150, value=80, step=10)
     with ctrl2:
         st.write("")
         st.write("")
@@ -378,7 +373,7 @@ with tab2:
             if tr.decision == "REFER":
                 st.session_state.refer_queue.append((c, tr))
             else:
-                tr = tracker.process_outcome(tr, c["_true_outcome"])
+                tr = tracker.process_outcome(tr, c["_true_outcome"], audit_findings=c.get("_audit_findings"))
                 audit_log.log_outcome(tr)
                 st.session_state.resolved_case_ids.add(c["case_id"])
                 st.session_state.traces.append(tr)
@@ -396,17 +391,25 @@ with tab2:
         st.rerun()
 
     decided_traces = [t for t in st.session_state.traces if t.decision != "REFER"]
-    correct_count = sum(
-        1 for t in decided_traces
-        if (t.decision == "APPROVE" and t.outcome == "repaid") or (t.decision == "REJECT" and t.outcome == "defaulted")
-    )
-    acc_pct = (correct_count / len(decided_traces) * 100) if decided_traces else 0.0
+    correct_flags = [
+        1.0 if ((t.decision == "APPROVE" and t.outcome == "repaid") or (t.decision == "REJECT" and t.outcome == "defaulted")) else 0.0
+        for t in decided_traces
+    ]
+    acc_pct = (np.mean(correct_flags) * 100) if correct_flags else 0.0
+
+    # High-confidence selective accuracy (top 50% confidence)
+    if len(decided_traces) >= 4:
+        sorted_tr = sorted(zip(decided_traces, correct_flags), key=lambda x: x[0].confidence, reverse=True)
+        top_half = sorted_tr[: len(sorted_tr) // 2]
+        sel_acc_pct = np.mean([x[1] for x in top_half]) * 100
+    else:
+        sel_acc_pct = acc_pct
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Streamed Cases", f"{st.session_state.processed_idx} / {len(st.session_state.cases)}")
-    k2.metric("Auto-Decision Accuracy", f"{acc_pct:.1f}%", f"{len(decided_traces)} auto-decided")
-    k3.metric("Pending REFER Queue", f"{len(st.session_state.refer_queue)}")
-    k4.metric("Stated Income Trust Shift", f"{tracker.reliability['stated_income']:.3f}", f"{tracker.reliability['stated_income'] - 0.50:+.3f}")
+    k2.metric("All Auto-Decided Acc", f"{acc_pct:.1f}%", f"{len(decided_traces)} auto-decided")
+    k3.metric("Top-50% Confident Acc", f"{sel_acc_pct:.1f}%", f"{sel_acc_pct - acc_pct:+.1f}% selective lift")
+    k4.metric("Pending REFER Queue", f"{len(st.session_state.refer_queue)}")
 
     if tracker.history:
         hist_df = pd.DataFrame(tracker.history)
@@ -421,7 +424,7 @@ with tab2:
         for col in hist_df.columns:
             ax2.plot(hist_df.index + 1, hist_df[col], label=col, color=palette.get(col, "#E2E8F0"), linewidth=2.4)
         ax2.axhline(0.50, color="#64748B", linestyle="--", linewidth=1, label="Initial Prior = 0.50")
-        ax2.set_title("Learned Source Reliability Trajectories (Truthfulness + Predictiveness)", color="#F8FAFC", fontsize=11, fontweight="bold")
+        ax2.set_title("Non-Circular Learned Source Reliability Trajectories", color="#F8FAFC", fontsize=11, fontweight="bold")
         ax2.set_xlabel("Resolved Outcomes", color="#94A3B8")
         ax2.set_ylabel("Effective Reliability", color="#94A3B8")
         ax2.set_ylim(0.15, 0.95)
@@ -441,7 +444,7 @@ with tab3:
         st.info(f"**{len(st.session_state.refer_queue)} REFER cases** awaiting delayed human resolution and outcome feedback.")
         if st.button("✅ Resolve All Queued REFER Cases & Feed Back Outcomes", type="primary"):
             for c, tr in st.session_state.refer_queue:
-                resolved = tracker.process_outcome(tr, c["_true_outcome"])
+                resolved = tracker.process_outcome(tr, c["_true_outcome"], audit_findings=c.get("_audit_findings"))
                 audit_log.log_outcome(resolved)
                 st.session_state.resolved_case_ids.add(c["case_id"])
                 st.session_state.traces.append(resolved)
@@ -451,21 +454,20 @@ with tab3:
         st.caption("No pending REFER cases in queue.")
 
     st.divider()
-    st.markdown("#### Counterfactual Leave-One-Source-Out (LOSO) Error Attribution")
+    st.markdown("#### 3-Way Error Attribution Taxonomy (Data Corruption vs. Threshold vs. Noise)")
     wrong_traces = [t for t in st.session_state.traces if t.error_attribution is not None]
 
     if not wrong_traces:
-        st.info("Stream cases in **Tab 2** (or simulate an outcome in **Tab 1**) to populate counterfactual attributions.")
+        st.info("Stream cases in **Tab 2** (or simulate an outcome in **Tab 1**) to populate attributions.")
     else:
         col_chart, col_table = st.columns([1, 1.6], gap="large")
         with col_chart:
-            causes = pd.Series([t.error_attribution["top_cause"] for t in wrong_traces]).value_counts()
+            cats = pd.Series([t.error_attribution["error_category"] for t in wrong_traces]).value_counts()
             fig3, ax3 = plt.subplots(figsize=(5, 3.8), facecolor="#0F172A")
             ax3.set_facecolor("#0F172A")
-            bar_colors = ["#F43F5E" if idx == "stated_income" else "#38BDF8" for idx in causes.index]
-            ax3.barh(causes.index, causes.values, color=bar_colors)
-            ax3.set_title("Counterfactual Culprit Count", color="#F8FAFC", fontsize=10.5, fontweight="bold")
-            ax3.set_xlabel("Wrong Decisions Attributed", color="#94A3B8")
+            ax3.barh(cats.index, cats.values, color="#38BDF8")
+            ax3.set_title("Error Taxonomy Breakdown", color="#F8FAFC", fontsize=10.5, fontweight="bold")
+            ax3.set_xlabel("Error Count", color="#94A3B8")
             ax3.tick_params(colors="#E2E8F0")
             ax3.grid(axis="x", color="#1E293B")
             for spine in ax3.spines.values():
@@ -480,12 +482,10 @@ with tab3:
                 rows.append({
                     "Case ID": t.case_id,
                     "Decision": t.decision,
-                    "Actual Outcome": t.outcome.upper(),
-                    "P(Default)": f"{t.p_default_predicted:.1%}",
-                    "Confidence": f"{t.confidence:.0%}",
-                    "Error Type": t.error_attribution["error_type"],
-                    "Top Culprit": t.error_attribution["top_cause"],
-                    "Flipped Without Source": t.error_attribution["decision_flipped_without_source"],
-                    "Shift Share": f"{t.error_attribution['contribution']:.0%}",
+                    "Outcome": t.outcome.upper(),
+                    "Category": t.error_attribution["error_category"],
+                    "Primary Driver": t.error_attribution["primary_driver"],
+                    "Flipped": t.error_attribution["decision_flipped_without_source"],
+                    "Blame Share": f"{t.error_attribution['contribution']:.0%}",
                 })
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)

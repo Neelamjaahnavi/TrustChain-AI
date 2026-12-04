@@ -1,7 +1,10 @@
 import math
+from typing import Any
 import numpy as np
 from sklearn.linear_model import LogisticRegression
 from core.schemas import DecisionTrace, Evidence
+
+ALL_SOURCES = ["credit_bureau", "bank_statement", "employer_letter", "stated_income"]
 
 
 def aggregate_source_signals(evidence_used: list[Evidence], excluded_source: str | None = None) -> dict[str, float]:
@@ -32,7 +35,7 @@ def compute_risk_from_evidence(
 
 
 class OutcomeCalibrator:
-    """Online Platt-style logistic calibrator mapping (risk_score, conflict_gap, missing) -> P(default)."""
+    """Per-source reliability-weighted logistic calibrator closing the black-box accuracy gap."""
 
     def __init__(self):
         self.X: list[list[float]] = []
@@ -40,39 +43,74 @@ class OutcomeCalibrator:
         self.model: LogisticRegression | None = None
 
     @staticmethod
-    def featurize(risk_score: float, conflicts: list[dict], missing_info: list[str]) -> list[float]:
+    def featurize(
+        evidence_used: list[Evidence],
+        reliabilities: dict[str, float],
+        conflicts: list[dict],
+        missing_info: list[str],
+        excluded_source: str | None = None,
+    ) -> list[float]:
+        src_sigs = aggregate_source_signals(evidence_used, excluded_source=excluded_source)
+        # Reliability-weighted source signals (0.0 if missing/excluded)
+        weighted_feats = [
+            src_sigs.get(s, 0.0) * (0.5 + reliabilities.get(s, 0.5))
+            for s in ALL_SOURCES
+        ]
         max_gap = max((c.get("discrepancy_pct", 0.0) / 100.0 for c in conflicts), default=0.0)
         has_conflict = 1.0 if conflicts else 0.0
-        return [risk_score, has_conflict, min(max_gap, 1.5), float(len(missing_info))]
+        return weighted_feats + [has_conflict, min(max_gap, 1.5), float(len(missing_info))]
 
-    def predict_default_prob(self, risk_score: float, conflicts: list[dict], missing_info: list[str]) -> float:
-        feats = self.featurize(risk_score, conflicts, missing_info)
-        prior_logit = 3.2 * (feats[0] - 0.48) + 0.75 * feats[1] + 0.65 * feats[2] + 0.15 * feats[3] - 0.15
+    def predict_default_prob(
+        self,
+        evidence_used: list[Evidence],
+        reliabilities: dict[str, float],
+        conflicts: list[dict],
+        missing_info: list[str],
+        excluded_source: str | None = None,
+    ) -> float:
+        feats = self.featurize(evidence_used, reliabilities, conflicts, missing_info, excluded_source)
+        # Domain-informed prior weights: bureau (-1.45), bank (-1.65), employer (-0.15), stated (-0.45)
+        prior_logit = (
+            -1.45 * feats[0]
+            - 1.65 * feats[1]
+            - 0.15 * feats[2]
+            - 0.45 * feats[3]
+            + 0.65 * feats[4]
+            + 0.70 * feats[5]
+            + 0.15 * feats[6]
+            - 0.20
+        )
         prior_prob = float(1.0 / (1.0 + math.exp(-prior_logit)))
 
         if self.model is None:
             return round(float(np.clip(prior_prob, 0.02, 0.98)), 4)
 
         learned_prob = float(self.model.predict_proba([feats])[0][1])
-        blend = min(1.0, len(self.y) / 80.0)
+        blend = min(1.0, len(self.y) / 60.0)
         prob = (1.0 - blend) * prior_prob + blend * learned_prob
         return round(float(np.clip(prob, 0.02, 0.98)), 4)
 
-    def update(self, risk_score: float, conflicts: list[dict], missing_info: list[str], outcome_good: bool) -> None:
-        self.X.append(self.featurize(risk_score, conflicts, missing_info))
+    def update(
+        self,
+        evidence_used: list[Evidence],
+        reliabilities: dict[str, float],
+        conflicts: list[dict],
+        missing_info: list[str],
+        outcome_good: bool,
+    ) -> None:
+        self.X.append(self.featurize(evidence_used, reliabilities, conflicts, missing_info))
         self.y.append(0 if outcome_good else 1)
         if len(self.y) >= 12 and len(set(self.y)) == 2 and len(self.y) % 4 == 0:
-            clf = LogisticRegression(C=1.0)
+            clf = LogisticRegression(C=0.6)
             clf.fit(np.array(self.X), np.array(self.y))
             self.model = clf
 
 
 class ReliabilityTracker:
     def __init__(self, sources: list[str] | None = None):
-        default_sources = ["credit_bureau", "bank_statement", "employer_letter", "stated_income"]
-        self.sources = sources or default_sources
+        self.sources = sources or list(ALL_SOURCES)
 
-        # 1. Truthfulness Beta(alpha_t, beta_t): cross-source corroboration & factual consistency
+        # 1. Truthfulness Beta(alpha_t, beta_t): learned from independent post-loan audits & cross-source checks
         self.alpha_t: dict[str, float] = {s: 2.0 for s in self.sources}
         self.beta_t: dict[str, float] = {s: 2.0 for s in self.sources}
         self.truthfulness: dict[str, float] = {s: 0.5 for s in self.sources}
@@ -82,7 +120,7 @@ class ReliabilityTracker:
         self.beta_p: dict[str, float] = {s: 2.0 for s in self.sources}
         self.predictiveness: dict[str, float] = {s: 0.5 for s in self.sources}
 
-        # Combined effective reliability used for decision weighting
+        # Combined reliability
         self.reliability: dict[str, float] = {s: 0.5 for s in self.sources}
         self.history: list[dict] = []
         self.calibrator = OutcomeCalibrator()
@@ -92,11 +130,10 @@ class ReliabilityTracker:
         p_val = self.alpha_p[source] / (self.alpha_p[source] + self.beta_p[source])
         self.truthfulness[source] = round(t_val, 4)
         self.predictiveness[source] = round(p_val, 4)
-        # Weight truthfulness (0.65) + outcome predictiveness (0.35)
         self.reliability[source] = round(0.65 * t_val + 0.35 * p_val, 4)
         return self.reliability[source]
 
-    def update_truthfulness(self, source: str, corroborated: bool, weight: float = 0.5) -> float:
+    def update_truthfulness(self, source: str, corroborated: bool, weight: float = 0.6) -> float:
         if corroborated:
             self.alpha_t[source] += weight
         else:
@@ -125,8 +162,8 @@ class ReliabilityTracker:
         trace: DecisionTrace,
         actual_outcome: str,
         approval_threshold: float = 0.48,
-    ) -> dict | None:
-        """Pure read-only Counterfactual Leave-One-Source-Out (LOSO) attribution."""
+    ) -> dict[str, Any] | None:
+        """Read-only Truth-Weighted Counterfactual LOSO attribution + 3-way error taxonomy."""
         outcome_good = actual_outcome == "repaid"
         wrong_approve = trace.decision == "APPROVE" and not outcome_good
         wrong_reject = trace.decision == "REJECT" and outcome_good
@@ -134,71 +171,108 @@ class ReliabilityTracker:
             return None
 
         pre_rel = dict(trace.reliability_snapshot) if trace.reliability_snapshot else dict(self.reliability)
+        pre_truth = dict(trace.truthfulness_snapshot) if trace.truthfulness_snapshot else dict(self.truthfulness)
         src_signals = aggregate_source_signals(trace.evidence_used)
 
-        cf_impacts: dict[str, dict] = {}
+        cf_impacts: dict[str, dict[str, Any]] = {}
+        max_raw_shift = 0.0
+        any_flipped = False
+
         for src in src_signals:
-            cf_risk = compute_risk_from_evidence(trace.evidence_used, pre_rel, excluded_source=src)
-            corrective_shift = (cf_risk - trace.risk_score) if wrong_approve else (trace.risk_score - cf_risk)
-            cf_decision = "APPROVE" if cf_risk < approval_threshold else "REJECT"
+            cf_p = self.calibrator.predict_default_prob(
+                trace.evidence_used,
+                pre_rel,
+                trace.conflicts,
+                trace.missing_info,
+                excluded_source=src,
+            )
+            raw_shift = (cf_p - trace.p_default_predicted) if wrong_approve else (trace.p_default_predicted - cf_p)
+            cf_decision = "APPROVE" if cf_p < approval_threshold else "REJECT"
             flipped = cf_decision != trace.decision
 
-            if corrective_shift > 0:
+            if raw_shift > 0:
+                max_raw_shift = max(max_raw_shift, raw_shift)
+                any_flipped = any_flipped or flipped
+                # Weight blame inversely by source truthfulness so honest sources aren't scapegoated
+                untrust_weight = max(0.10, 1.05 - pre_truth.get(src, 0.5))
+                blame_score = raw_shift * untrust_weight
                 cf_impacts[src] = {
-                    "corrective_shift": round(corrective_shift, 4),
+                    "raw_shift": round(raw_shift, 4),
+                    "blame_score": round(blame_score, 4),
                     "decision_flipped": flipped,
-                    "cf_risk": cf_risk,
+                    "cf_p_default": cf_p,
                 }
 
-        if not cf_impacts:
-            return None
+        # 3-Way Error Taxonomy
+        has_conflict = len(trace.conflicts) > 0
+        if any_flipped or has_conflict or max_raw_shift >= 0.08:
+            error_category = "DATA_CORRUPTION"
+        elif 0.36 <= trace.p_default_predicted <= 0.60:
+            error_category = "MODEL_THRESHOLD_ERROR"
+        else:
+            error_category = "IRREDUCIBLE_NOISE"
 
-        total_shift = sum(v["corrective_shift"] for v in cf_impacts.values())
+        if not cf_impacts:
+            return {
+                "method": "TRUTH_WEIGHTED_COUNTERFACTUAL_LOSO",
+                "error_category": error_category,
+                "error_type": "FALSE_APPROVE" if wrong_approve else "FALSE_REJECT",
+                "top_cause": None,
+                "decision_flipped_without_source": False,
+                "contribution": 0.0,
+                "source_deltas": {},
+            }
+
+        total_blame = sum(v["blame_score"] for v in cf_impacts.values())
         ranked = sorted(
             cf_impacts.items(),
-            key=lambda x: (x[1]["decision_flipped"], x[1]["corrective_shift"]),
+            key=lambda x: (x[1]["decision_flipped"], x[1]["blame_score"]),
             reverse=True,
         )
         top_src, top_info = ranked[0]
         return {
-            "method": "COUNTERFACTUAL_LEAVE_ONE_SOURCE_OUT",
+            "method": "TRUTH_WEIGHTED_COUNTERFACTUAL_LOSO",
+            "error_category": error_category,
             "error_type": "FALSE_APPROVE" if wrong_approve else "FALSE_REJECT",
-            "top_cause": top_src,
+            "top_cause": top_src if error_category == "DATA_CORRUPTION" else None,
+            "primary_driver": top_src,
             "decision_flipped_without_source": top_info["decision_flipped"],
-            "contribution": round(top_info["corrective_shift"] / total_shift, 2),
-            "source_deltas": {k: v["corrective_shift"] for k, v in ranked},
+            "contribution": round(top_info["blame_score"] / total_blame, 2),
+            "source_deltas": {k: v["raw_shift"] for k, v in ranked},
         }
 
     def process_outcome(
         self,
         trace: DecisionTrace,
         actual_outcome: str,
+        audit_findings: dict[str, bool] | None = None,
         approval_threshold: float = 0.48,
     ) -> DecisionTrace:
-        """Updates truthfulness, predictiveness, and calibrator from resolved outcomes."""
+        """Updates truthfulness (from non-circular audits/consistency), predictiveness, and calibrator."""
         outcome_good = actual_outcome == "repaid"
         trace.outcome = actual_outcome
         trace.error_attribution = self.compute_attribution(trace, actual_outcome, approval_threshold)
 
-        # 1. Update truthfulness from cross-source corroboration
-        has_income_conflict = any(c.get("field") == "annual_income" for c in trace.conflicts)
+        # 1. Non-circular Truthfulness update from post-loan audit findings + independent bureau/bank checks
+        if audit_findings:
+            for src, is_truthful in audit_findings.items():
+                if src in self.sources:
+                    self.update_truthfulness(src, corroborated=is_truthful, weight=0.85)
+        else:
+            # Independent check: does credit_bureau score align with bank_statement DTI?
+            ev_map = {e.id: e.signal for e in trace.evidence_used}
+            if "ev_credit_score" in ev_map and "ev_dti_ratio" in ev_map:
+                consistent = (ev_map["ev_credit_score"] * ev_map["ev_dti_ratio"]) >= -0.15
+                self.update_truthfulness("credit_bureau", corroborated=consistent, weight=0.25)
+                self.update_truthfulness("bank_statement", corroborated=consistent, weight=0.25)
+
+        # 2. Predictiveness update via log-likelihood ratio
         src_signals = aggregate_source_signals(trace.evidence_used)
-        consensus_sign = np.sign(sum(src_signals.values())) if src_signals else 0.0
-
-        for src, sig in src_signals.items():
-            if src == "stated_income" and has_income_conflict:
-                self.update_truthfulness(src, corroborated=False, weight=0.65)
-            elif src == "bank_statement" and has_income_conflict:
-                self.update_truthfulness(src, corroborated=True, weight=0.45)
-            else:
-                agrees_with_consensus = (np.sign(sig) == consensus_sign) or consensus_sign == 0.0
-                self.update_truthfulness(src, corroborated=agrees_with_consensus, weight=0.35)
-
-        # 2. Update outcome predictiveness
         for src, sig in src_signals.items():
             self.update(src, sig, outcome_good)
 
-        # 3. Update Platt probability calibrator
-        self.calibrator.update(trace.risk_score, trace.conflicts, trace.missing_info, outcome_good)
+        # 3. Calibrator update on per-source reliability-weighted features
+        pre_rel = dict(trace.reliability_snapshot) if trace.reliability_snapshot else dict(self.reliability)
+        self.calibrator.update(trace.evidence_used, pre_rel, trace.conflicts, trace.missing_info, outcome_good)
         self.history.append(dict(self.reliability))
         return trace

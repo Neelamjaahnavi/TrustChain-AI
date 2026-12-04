@@ -1,3 +1,4 @@
+import copy
 import random
 from datetime import datetime, timedelta
 import numpy as np
@@ -31,74 +32,100 @@ def generate_dataset(n_cases: int = 300, seed: int = 42) -> list[dict]:
 
         corrupt_sources: list[str] = []
 
-        # 2. Source 1: credit_bureau (~92% reliable)
+        # 2. Source 1: credit_bureau (~92% truthful)
         if rng.random() < 0.92:
-            bureau_noise = rng.normal(0, 12)
+            bureau_noise = rng.normal(0, 10)
         else:
-            bureau_noise = rng.normal(95, 20) if defaulted else rng.normal(-95, 20)
+            bureau_noise = rng.normal(105, 20) if defaulted else rng.normal(-105, 20)
             corrupt_sources.append("credit_bureau")
         reported_credit = int(np.clip(true_credit + bureau_noise, 450, 850))
 
-        # 3. Source 2: bank_statement (~88% reliable)
+        # 3. Source 2: bank_statement (~88% truthful)
         if rng.random() < 0.88:
-            bank_income = round(true_income * float(rng.normal(1.0, 0.03)), 2)
-            bank_debt = round(true_debt * float(rng.normal(1.0, 0.04)), 2)
+            bank_income = round(true_income * float(rng.normal(1.0, 0.025)), 2)
+            bank_debt = round(true_debt * float(rng.normal(1.0, 0.03)), 2)
         else:
-            bank_income = round(true_income * float(rng.uniform(1.30, 1.50)), 2)
-            bank_debt = round(true_debt * 0.70, 2)
+            bank_income = round(true_income * float(rng.uniform(1.35, 1.55)), 2)
+            bank_debt = round(true_debt * 0.65, 2)
             corrupt_sources.append("bank_statement")
 
-        # 4. Source 3: employer_letter (~74% reliable)
+        # 4. Source 3: employer_letter (~74% truthful, non-predictive of default)
         if rng.random() < 0.74:
             reported_emp_years = emp_years
         else:
-            reported_emp_years = round(emp_years + float(rng.uniform(3.0, 6.0)), 1)
+            reported_emp_years = round(emp_years + float(rng.uniform(3.0, 6.5)), 1)
             corrupt_sources.append("employer_letter")
 
-        # 5. Source 4: stated_income (noisy & heavily inflated on defaulters: 65% vs 18%)
-        inflate_prob = 0.65 if defaulted else 0.18
+        # 5. Source 4: stated_income (heavily inflated on defaulters: 68% vs 18%)
+        inflate_prob = 0.68 if defaulted else 0.18
         if rng.random() < inflate_prob:
-            # Mix of sub-threshold (15-20%) and major (25-70%) inflation
-            factor = float(rng.uniform(1.16, 1.70))
+            factor = float(rng.uniform(1.18, 1.72))
             stated_inc = round(true_income * factor, 2)
             corrupt_sources.append("stated_income")
         else:
-            stated_inc = round(true_income * float(rng.normal(1.0, 0.04)), 2)
+            stated_inc = round(true_income * float(rng.normal(1.0, 0.035)), 2)
 
-        # 6. Inject missing info (~10% of cases)
-        id_verified = False if py_rng.random() < 0.05 else True
-        if py_rng.random() < 0.06:
+        # 6. Inject missing info (~9% of cases)
+        id_verified = False if py_rng.random() < 0.04 else True
+        if py_rng.random() < 0.05:
             bank_income = None
 
-        # Primary corrupt source if any corruption occurred, else None
+        doc_metadata = {
+            "credit_bureau": {"doc_id": f"CB-{1000+i}", "version": "v2.1"},
+            "bank_statement": {"doc_id": f"BS-{1000+i}", "version": "v1.4"},
+            "employer_letter": {"doc_id": f"EL-{1000+i}", "version": "v1.0"},
+            "stated_income": {"doc_id": f"APP-{1000+i}", "version": "v1.0"},
+        }
+
+        sources = {
+            "credit_bureau": {"credit_score": reported_credit},
+            "bank_statement": {"verified_income": bank_income, "annual_debt": bank_debt},
+            "employer_letter": {"employment_years": reported_emp_years},
+            "stated_income": {"declared_income": stated_inc},
+        }
+
+        # Clean counterfactual snapshot (what the application looks like without data corruption)
+        clean_sources = {
+            "credit_bureau": {"credit_score": true_credit},
+            "bank_statement": {"verified_income": true_income, "annual_debt": round(true_debt, 2)},
+            "employer_letter": {"employment_years": emp_years},
+            "stated_income": {"declared_income": true_income},
+        }
+
+        # Post-loan independent audit findings (available on ~55% of resolved outcomes)
+        audit_findings = None
+        if py_rng.random() < 0.55:
+            audit_findings = {
+                src: (src not in corrupt_sources)
+                for src in ["credit_bureau", "bank_statement", "employer_letter", "stated_income"]
+            }
+
         primary_corrupt = (
             "stated_income" if "stated_income" in corrupt_sources
             else (corrupt_sources[0] if corrupt_sources else None)
         )
 
-        cases.append({
+        case_dict = {
             "case_id": case_id,
             "timestamp": ts,
             "applicant_name": f"Applicant_{i} Sharma",
             "ssn": f"{py_rng.randint(100,999)}-{py_rng.randint(10,99)}-{py_rng.randint(1000,9999)}",
             "email": f"applicant{i}@example.com",
             "id_verified": id_verified,
-            "doc_metadata": {
-                "credit_bureau": {"doc_id": f"CB-{1000+i}", "version": "v2.1"},
-                "bank_statement": {"doc_id": f"BS-{1000+i}", "version": "v1.4"},
-                "employer_letter": {"doc_id": f"EL-{1000+i}", "version": "v1.0"},
-                "stated_income": {"doc_id": f"APP-{1000+i}", "version": "v1.0"},
-            },
-            "sources": {
-                "credit_bureau": {"credit_score": reported_credit},
-                "bank_statement": {"verified_income": bank_income, "annual_debt": bank_debt},
-                "employer_letter": {"employment_years": reported_emp_years},
-                "stated_income": {"declared_income": stated_inc},
-            },
+            "doc_metadata": doc_metadata,
+            "sources": sources,
             "_true_outcome": true_outcome,
             "_true_default_prob": round(true_default_prob, 4),
             "_corrupt_source": primary_corrupt,
             "_corrupt_sources": corrupt_sources,
-        })
+            "_audit_findings": audit_findings,
+        }
+
+        clean_case = copy.deepcopy(case_dict)
+        clean_case["id_verified"] = True
+        clean_case["sources"] = clean_sources
+        case_dict["_clean_case"] = clean_case
+
+        cases.append(case_dict)
 
     return cases
