@@ -87,20 +87,24 @@ if "traces" not in st.session_state:
     st.session_state.traces = []
 if "refer_queue" not in st.session_state:
     st.session_state.refer_queue = []
+if "resolved_case_ids" not in st.session_state:
+    st.session_state.resolved_case_ids = set()
 if "processed_idx" not in st.session_state:
     st.session_state.processed_idx = 0
 if "selected_case_id" not in st.session_state:
     st.session_state.selected_case_id = st.session_state.cases[0]["case_id"]
 
 tracker: ReliabilityTracker = st.session_state.tracker
-engine = TrustChainEngine(use_policies=True, calibrator=tracker.calibrator)
+engine = TrustChainEngine(use_policies=True, tracker=tracker)
 audit_log = HashChainedAuditLog("audit_log.jsonl")
 
 
 def find_preset_case(kind: str) -> str:
     for c in st.session_state.cases[:80]:
         tr = engine.decide(c, tracker.reliability)
-        if kind == "conflict" and len(tr.conflicts) > 0:
+        if kind == "conflict" and any(x["severity"] == "SEVERE" for x in tr.conflicts):
+            return c["case_id"]
+        if kind == "moderate" and any(x["severity"] == "MODERATE" for x in tr.conflicts):
             return c["case_id"]
         if kind == "approve" and tr.decision == "APPROVE" and c["_true_outcome"] == "repaid":
             return c["case_id"]
@@ -115,7 +119,7 @@ def find_preset_case(kind: str) -> str:
 
 with st.sidebar:
     st.markdown("### 🛡️ Live Source Reliability")
-    st.caption("Likelihood-ratio Bayesian trust updated from outcomes & calibrated confidence.")
+    st.caption("Tracks Truthfulness (corroboration) + Predictiveness (outcome likelihood) separately.")
 
     source_labels = {
         "credit_bureau": "Credit Bureau",
@@ -126,11 +130,12 @@ with st.sidebar:
 
     for src, label in source_labels.items():
         val = tracker.reliability[src]
-        delta = val - 0.50
+        t_val = tracker.truthfulness[src]
+        p_val = tracker.predictiveness[src]
         st.metric(
             label=label,
             value=f"{val:.3f}",
-            delta=f"{delta:+.3f} (α={tracker.alpha[src]:.1f}, β={tracker.beta[src]:.1f})",
+            delta=f"Truth: {t_val:.2f} | Pred: {p_val:.2f}",
         )
         st.progress(float(np.clip(val, 0.0, 1.0)))
 
@@ -138,14 +143,14 @@ with st.sidebar:
     st.markdown("### ⚡ Demo Quick-Jump")
     if st.button("✅ Clean Approval", use_container_width=True):
         st.session_state.selected_case_id = find_preset_case("approve")
-    if st.button("⚠️ Income Conflict (>20%)", use_container_width=True):
+    if st.button("📊 Moderate Conflict (Risk Scored)", use_container_width=True):
+        st.session_state.selected_case_id = find_preset_case("moderate")
+    if st.button("⚠️ Severe Conflict (>45% Refer)", use_container_width=True):
         st.session_state.selected_case_id = find_preset_case("conflict")
     if st.button("🕵️ Hidden Default Trap", use_container_width=True):
         st.session_state.selected_case_id = find_preset_case("trap")
     if st.button("🚫 High-DTI Policy Reject", use_container_width=True):
         st.session_state.selected_case_id = find_preset_case("reject")
-    if st.button("📄 Missing Document Refer", use_container_width=True):
-        st.session_state.selected_case_id = find_preset_case("missing")
 
 
 st.markdown(
@@ -154,8 +159,8 @@ st.markdown(
         <div class="hero-badge">SNH-AI-05 • SELF-AUDITING AI DECISION ENGINE</div>
         <h1 class="hero-title">TrustChain AI — Glass-Box Loan Underwriting</h1>
         <p class="hero-sub">
-            PII Redaction → Provenance &amp; Conflict Graph → Policy Gates →
-            Platt-Calibrated Confidence &amp; Counterfactual LOSO Attribution
+            PII Redaction → Provenance &amp; Graded Conflict Scoring → Policy Gates →
+            Tamper-Evident Dual-Event Hash Chain &amp; Counterfactual LOSO Attribution
         </p>
     </div>
     """,
@@ -231,7 +236,7 @@ with tab1:
         if trace.conflicts:
             for c_item in trace.conflicts:
                 st.warning(
-                    f"**Conflict Detected ({c_item['discrepancy_pct']}% gap):** "
+                    f"**{c_item['severity']} Conflict ({c_item['discrepancy_pct']}% gap):** "
                     f"Stated income `${c_item['values']['stated_income']:,.0f}` vs. "
                     f"Bank statement `${c_item['values']['bank_statement']:,.0f}`"
                 )
@@ -239,17 +244,28 @@ with tab1:
             st.error(f"**Missing Mandatory Evidence:** `{', '.join(trace.missing_info)}`")
 
         st.markdown("#### Post-Decision Outcome Feedback")
-        if st.button("⚡ Simulate Real-World Outcome, Log & Update Trust", type="primary", use_container_width=True):
+        already_resolved = selected_id in st.session_state.resolved_case_ids
+        if st.button(
+            "✅ Outcome Already Logged" if already_resolved else "⚡ Simulate Real-World Outcome, Log & Update Trust",
+            type="primary",
+            use_container_width=True,
+            disabled=already_resolved,
+        ):
+            audit_log.append(trace)
             updated = tracker.process_outcome(trace, case["_true_outcome"])
-            audit_log.append(updated)
+            audit_log.log_outcome(updated)
+            st.session_state.resolved_case_ids.add(selected_id)
             st.session_state.traces.append(updated)
-            if updated.outcome == "repaid":
-                st.success("Outcome Logged: **REPAID** — Likelihood weights & Platt calibrator updated.")
-            else:
-                st.error("Outcome Logged: **DEFAULTED** — Misleading sources penalized & calibrator updated.")
+            st.rerun()
 
-            if updated.error_attribution:
-                attr = updated.error_attribution
+        existing = next((t for t in reversed(st.session_state.traces) if t.case_id == selected_id and t.outcome), None)
+        if existing:
+            if existing.outcome == "repaid":
+                st.success("Outcome Logged: **REPAID** — Chained `OUTCOME` event written to `audit_log.jsonl`.")
+            else:
+                st.error("Outcome Logged: **DEFAULTED** — Chained `OUTCOME` event written to `audit_log.jsonl`.")
+            if existing.error_attribution:
+                attr = existing.error_attribution
                 st.markdown(
                     f"""
                     <div class="audit-card" style="border-color:#EF4444; background:rgba(127,29,29,0.22);">
@@ -330,7 +346,7 @@ with tab1:
             )
         with c_ver:
             valid, count = audit_log.verify_chain()
-            st.caption(f"Chain Integrity: {'✅ VERIFIED' if valid else '❌ BROKEN'} ({count} persisted traces)")
+            st.caption(f"Chain Integrity: {'✅ VERIFIED' if valid else '❌ BROKEN'} ({count} chained events)")
 
         with st.expander("Inspect Full JSON Trace", expanded=True):
             st.code(trace_json, language="json")
@@ -355,12 +371,16 @@ with tab2:
         end = min(start + n_run, len(st.session_state.cases))
         for idx in range(start, end):
             c = st.session_state.cases[idx]
-            tr = engine.decide(c, tracker.reliability, prev_hash=audit_log.last_hash())
+            if c["case_id"] in st.session_state.resolved_case_ids:
+                continue
+            tr = engine.decide(c, tracker.reliability)
+            audit_log.append(tr)
             if tr.decision == "REFER":
                 st.session_state.refer_queue.append((c, tr))
             else:
                 tr = tracker.process_outcome(tr, c["_true_outcome"])
-                audit_log.append(tr)
+                audit_log.log_outcome(tr)
+                st.session_state.resolved_case_ids.add(c["case_id"])
                 st.session_state.traces.append(tr)
         st.session_state.processed_idx = end
         st.rerun()
@@ -369,7 +389,10 @@ with tab2:
         st.session_state.tracker = ReliabilityTracker()
         st.session_state.traces = []
         st.session_state.refer_queue = []
+        st.session_state.resolved_case_ids = set()
         st.session_state.processed_idx = 0
+        if audit_log.path.exists():
+            audit_log.path.unlink()
         st.rerun()
 
     decided_traces = [t for t in st.session_state.traces if t.decision != "REFER"]
@@ -398,9 +421,9 @@ with tab2:
         for col in hist_df.columns:
             ax2.plot(hist_df.index + 1, hist_df[col], label=col, color=palette.get(col, "#E2E8F0"), linewidth=2.4)
         ax2.axhline(0.50, color="#64748B", linestyle="--", linewidth=1, label="Initial Prior = 0.50")
-        ax2.set_title("Learned Source Reliability Trajectories (Likelihood-Ratio Updates)", color="#F8FAFC", fontsize=11, fontweight="bold")
+        ax2.set_title("Learned Source Reliability Trajectories (Truthfulness + Predictiveness)", color="#F8FAFC", fontsize=11, fontweight="bold")
         ax2.set_xlabel("Resolved Outcomes", color="#94A3B8")
-        ax2.set_ylabel("Reliability α / (α + β)", color="#94A3B8")
+        ax2.set_ylabel("Effective Reliability", color="#94A3B8")
         ax2.set_ylim(0.15, 0.95)
         ax2.tick_params(colors="#94A3B8")
         ax2.grid(color="#1E293B", linestyle="-", linewidth=0.8)
@@ -419,7 +442,8 @@ with tab3:
         if st.button("✅ Resolve All Queued REFER Cases & Feed Back Outcomes", type="primary"):
             for c, tr in st.session_state.refer_queue:
                 resolved = tracker.process_outcome(tr, c["_true_outcome"])
-                audit_log.append(resolved)
+                audit_log.log_outcome(resolved)
+                st.session_state.resolved_case_ids.add(c["case_id"])
                 st.session_state.traces.append(resolved)
             st.session_state.refer_queue = []
             st.rerun()
@@ -464,4 +488,4 @@ with tab3:
                     "Flipped Without Source": t.error_attribution["decision_flipped_without_source"],
                     "Shift Share": f"{t.error_attribution['contribution']:.0%}",
                 })
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True) 
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)

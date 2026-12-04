@@ -24,13 +24,21 @@ def evaluate_policies(dti: float | None, missing_info: list[str], conflicts: lis
     if missing_violated and forced_decision is None:
         forced_decision = "REFER"
 
-    # Rule 3: Unresolved major conflict (>20% discrepancy) -> REFER
-    major_conflicts = [c for c in conflicts if c.get("severity") == "MAJOR"]
-    conflict_violated = len(major_conflicts) > 0
+    # Rule 3: Severe income conflict (>45%) -> REFER; moderate (14-45%) -> graded risk penalty
+    severe_conflicts = [c for c in conflicts if c.get("severity") == "SEVERE"]
+    moderate_conflicts = [c for c in conflicts if c.get("severity") == "MODERATE"]
+    conflict_violated = len(severe_conflicts) > 0
+    detail = (
+        f"{len(severe_conflicts)} severe conflict(s) (>45%)"
+        if conflict_violated
+        else f"{len(moderate_conflicts)} moderate conflict(s) routed to risk feature"
+        if moderate_conflicts
+        else "Sources consistent"
+    )
     checks.append({
-        "rule": "NO_UNRESOLVED_MAJOR_CONFLICTS",
+        "rule": "NO_SEVERE_INCOME_CONFLICTS",
         "passed": not conflict_violated,
-        "detail": f"{len(major_conflicts)} major conflict(s) detected" if conflict_violated else "Sources consistent",
+        "detail": detail,
         "action": "REFER" if conflict_violated else "PASS",
     })
     if conflict_violated and forced_decision is None:

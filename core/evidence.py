@@ -44,7 +44,7 @@ def extract_evidence_and_checks(app: dict) -> tuple[list[Evidence], list[dict], 
     else:
         missing_info.append("credit_score")
 
-    # 2. Bank Statement (Verified DTI Ratio — single non-redundant bank metric)
+    # 2. Bank Statement (Verified DTI + Income)
     bs = sources.get("bank_statement", {})
     bs_meta = meta.get("bank_statement", {})
     verified_inc = bs.get("verified_income")
@@ -115,17 +115,32 @@ def extract_evidence_and_checks(app: dict) -> tuple[list[Evidence], list[dict], 
             version=si_meta.get("version", "v1"),
         ))
 
-    # Cross-source conflict check (> 20% discrepancy)
+    # 5. Cross-source income discrepancy (graded risk feature + conflict metadata)
     if verified_inc and declared_inc and verified_inc > 0:
         pct_diff = abs(declared_inc - verified_inc) / verified_inc
-        if pct_diff > 0.20:
+        if pct_diff > 0.14:
+            severity = "SEVERE" if pct_diff > 0.45 else "MODERATE"
             conflicts.append({
                 "field": "annual_income",
                 "sources": ["stated_income", "bank_statement"],
                 "evidence_ids": ["ev_declared_income", "ev_verified_income"],
                 "values": {"stated_income": declared_inc, "bank_statement": verified_inc},
                 "discrepancy_pct": round(pct_diff * 100, 1),
-                "severity": "MAJOR",
+                "severity": severity,
             })
+            if declared_inc > verified_inc:
+                # Graded risk signal emitted by bank_statement corroboration check
+                gap_sig = _clamp(-((pct_diff - 0.10) / 0.30))
+                evidence_list.append(Evidence(
+                    id="ev_income_discrepancy",
+                    source="bank_statement",
+                    field="income_inflation_gap",
+                    value=round(pct_diff, 4),
+                    signal=gap_sig,
+                    timestamp=ts,
+                    doc_id=bs_meta.get("doc_id", "DOC-BS"),
+                    doc_hash=_doc_hash(bs),
+                    version=bs_meta.get("version", "v1"),
+                ))
 
     return evidence_list, conflicts, missing_info, dti

@@ -1,5 +1,6 @@
+import json
 from pathlib import Path
-from core.schemas import DecisionTrace
+from core.schemas import DecisionTrace, OutcomeEvent
 
 
 class HashChainedAuditLog:
@@ -12,15 +13,24 @@ class HashChainedAuditLog:
         lines = self.path.read_text(encoding="utf-8").strip().splitlines()
         if not lines:
             return "GENESIS"
-        last_trace = DecisionTrace.model_validate_json(lines[-1])
-        return last_trace.trace_hash or "GENESIS"
+        data = json.loads(lines[-1])
+        return data.get("trace_hash") or "GENESIS"
 
-    def append(self, trace: DecisionTrace) -> DecisionTrace:
-        if not trace.trace_hash:
-            trace.seal(prev_hash=self.last_hash())
+    def append(self, record: DecisionTrace | OutcomeEvent) -> DecisionTrace | OutcomeEvent:
+        # Always re-seal at append time so delayed REFER resolutions never carry stale prev_hash
+        record.seal(prev_hash=self.last_hash())
         with self.path.open("a", encoding="utf-8") as f:
-            f.write(trace.model_dump_json() + "\n")
-        return trace
+            f.write(record.model_dump_json() + "\n")
+        return record
+
+    def log_outcome(self, trace: DecisionTrace) -> OutcomeEvent:
+        event = OutcomeEvent(
+            case_id=trace.case_id,
+            decision_trace_hash=trace.trace_hash,
+            outcome=trace.outcome or "unknown",
+            error_attribution=trace.error_attribution,
+        )
+        return self.append(event)  # type: ignore[return-value]
 
     def verify_chain(self) -> tuple[bool, int]:
         if not self.path.exists():
@@ -28,10 +38,16 @@ class HashChainedAuditLog:
         lines = self.path.read_text(encoding="utf-8").strip().splitlines()
         expected_prev = "GENESIS"
         for idx, line in enumerate(lines, 1):
-            tr = DecisionTrace.model_validate_json(line)
-            if tr.prev_hash != expected_prev:
+            raw = json.loads(line)
+            ev_type = raw.get("event_type", "DECISION")
+            rec: DecisionTrace | OutcomeEvent = (
+                OutcomeEvent.model_validate(raw)
+                if ev_type == "OUTCOME"
+                else DecisionTrace.model_validate(raw)
+            )
+            if rec.prev_hash != expected_prev:
                 return False, idx
-            if tr.compute_hash() != tr.trace_hash:
+            if rec.compute_hash() != rec.trace_hash:
                 return False, idx
-            expected_prev = tr.trace_hash
+            expected_prev = rec.trace_hash
         return True, len(lines)
