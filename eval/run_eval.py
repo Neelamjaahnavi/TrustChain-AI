@@ -10,101 +10,128 @@ def compute_ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10) -> floa
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     ece = 0.0
     for i in range(n_bins):
-        if i == n_bins - 1:
-            mask = (probs >= bins[i]) & (probs <= bins[i + 1])
-        else:
-            mask = (probs >= bins[i]) & (probs < bins[i + 1])
+        mask = (probs >= bins[i]) & (probs <= bins[i + 1]) if i == n_bins - 1 else (probs >= bins[i]) & (probs < bins[i + 1])
         if np.any(mask):
             ece += np.mean(mask) * abs(np.mean(probs[mask]) - np.mean(labels[mask]))
-    return round(float(ece), 4)
+    return float(ece)
 
 
-def run_benchmark(n_cases: int = 300, seed: int = 42) -> tuple[pd.DataFrame, pd.DataFrame]:
-    cases = generate_dataset(n_cases=n_cases, seed=seed)
+def evaluate_single_seed(seed: int, n_warmup: int = 150, n_test: int = 150) -> tuple[dict, pd.DataFrame]:
+    cases = generate_dataset(n_cases=n_warmup + n_test, seed=seed)
+    warmup_cases = cases[:n_warmup]
+    test_cases = cases[n_warmup:]
 
-    configs = [
-        ("1. Baseline (Equal Weights, No Audit)", False, False),
-        ("2. TrustChain (Audit Only, No Feedback)", True, False),
-        ("3. TrustChain (Audit + Live Feedback)", True, True),
-    ]
+    # Train TrustChain tracker & calibrator on warmup stream (including delayed human resolution on REFERs)
+    tracker = ReliabilityTracker()
+    tc_engine = TrustChainEngine(use_policies=True, calibrator=tracker.calibrator)
 
-    summary_rows = []
-    feedback_history = []
+    for c in warmup_cases:
+        tr = tc_engine.decide(c, tracker.reliability)
+        tracker.process_outcome(tr, c["_true_outcome"])
 
-    for name, use_policies, use_feedback in configs:
-        engine = TrustChainEngine(use_policies=use_policies)
-        tracker = ReliabilityTracker()
-        fixed_rel = {s: 0.5 for s in tracker.sources}
+    # Baseline engine (fixed equal priors, uncalibrated)
+    base_tracker = ReliabilityTracker()
+    base_engine = TrustChainEngine(use_policies=False, calibrator=base_tracker.calibrator)
+    fixed_rel = {s: 0.5 for s in tracker.sources}
 
-        correct = 0
-        decided = 0
-        pred_default_probs = []
-        actual_defaults = []
-        wrong_total = 0
-        attr_hits = 0
+    # Audit-only engine (policies on, no feedback learning)
+    audit_tracker = ReliabilityTracker()
+    audit_engine = TrustChainEngine(use_policies=True, calibrator=audit_tracker.calibrator)
 
-        for case in cases:
-            rels = tracker.reliability if use_feedback else fixed_rel
-            trace = engine.decide(case, rels)
+    records = {
+        "Baseline": {"correct": [], "probs": [], "labels": [], "attr_hits": []},
+        "TrustChain (Audit Only)": {"correct": [], "probs": [], "labels": [], "attr_hits": []},
+        "TrustChain (Audit + Feedback)": {"correct": [], "probs": [], "labels": [], "attr_hits": []},
+    }
 
-            true_outcome = case["_true_outcome"]
-            actual_default = 1.0 if true_outcome == "defaulted" else 0.0
+    for c in test_cases:
+        y_default = 1.0 if c["_true_outcome"] == "defaulted" else 0.0
+        repaid = c["_true_outcome"] == "repaid"
 
-            if use_feedback:
-                trace = tracker.process_outcome(trace, true_outcome)
-                feedback_history.append(dict(tracker.reliability))
-            else:
-                eval_tracker = ReliabilityTracker()
-                eval_tracker.reliability = dict(fixed_rel)
-                trace = eval_tracker.process_outcome(trace, true_outcome)
+        tr_base = base_engine.decide(c, fixed_rel)
+        tr_audit = audit_engine.decide(c, fixed_rel)
+        tr_tc = tc_engine.decide(c, tracker.reliability)
 
-            if trace.decision != "REFER":
-                decided += 1
-                pred_approve = trace.decision == "APPROVE"
-                actual_repaid = true_outcome == "repaid"
-                if pred_approve == actual_repaid:
-                    correct += 1
-                else:
-                    wrong_total += 1
-                    if trace.error_attribution and trace.error_attribution["top_cause"] == case["_corrupt_source"]:
-                        attr_hits += 1
+        # Matched-coverage evaluation: evaluate on cases where TrustChain auto-decides (non-REFER)
+        if tr_tc.decision != "REFER":
+            for label, tr, trk in [
+                ("Baseline", tr_base, base_tracker),
+                ("TrustChain (Audit Only)", tr_audit, audit_tracker),
+                ("TrustChain (Audit + Feedback)", tr_tc, tracker),
+            ]:
+                # Force score verdict if audit-only referred while learned trust resolved it
+                verdict = tr.decision if tr.decision != "REFER" else ("APPROVE" if tr.p_default_predicted < 0.48 else "REJECT")
+                is_correct = (verdict == "APPROVE") == repaid
+                records[label]["correct"].append(float(is_correct))
+                records[label]["probs"].append(tr.p_default_predicted)
+                records[label]["labels"].append(y_default)
 
-                pred_default_probs.append(trace.risk_score)
-                actual_defaults.append(actual_default)
+                if not is_correct and c["_corrupt_source"] is not None:
+                    tr_eval = tr.model_copy(update={"decision": verdict})
+                    tr_eval = trk.process_outcome(tr_eval, c["_true_outcome"])
+                    if tr_eval.error_attribution:
+                        hit = tr_eval.error_attribution["top_cause"] in c["_corrupt_sources"]
+                        records[label]["attr_hits"].append(float(hit))
+        else:
+            # Delayed human resolution on REFER cases feeds back without selection bias
+            tracker.process_outcome(tr_tc, c["_true_outcome"])
 
-        probs_arr = np.array(pred_default_probs)
-        labels_arr = np.array(actual_defaults)
-        brier = round(float(np.mean((probs_arr - labels_arr) ** 2)), 4)
-        ece = compute_ece(probs_arr, labels_arr)
-        acc = round(correct / max(decided, 1), 4)
-        attr_acc = round(attr_hits / max(wrong_total, 1), 4)
+    seed_metrics = {}
+    for label, d in records.items():
+        probs = np.array(d["probs"])
+        labels = np.array(d["labels"])
+        seed_metrics[label] = {
+            "coverage": len(probs) / n_test,
+            "accuracy": float(np.mean(d["correct"])),
+            "brier": float(np.mean((probs - labels) ** 2)),
+            "ece": compute_ece(probs, labels),
+            "attr_acc": float(np.mean(d["attr_hits"])) if d["attr_hits"] else 0.0,
+        }
 
-        summary_rows.append({
-            "System": name,
-            "Decided Cases": decided,
-            "Accuracy": f"{acc:.2%}",
-            "Brier Score (↓)": brier,
-            "ECE (↓)": ece,
-            "Error Attribution Acc (↑)": f"{attr_acc:.2%}",
+    return seed_metrics, pd.DataFrame(tracker.history)
+
+
+def run_multi_seed_benchmark(n_seeds: int = 20) -> tuple[pd.DataFrame, pd.DataFrame]:
+    all_runs = []
+    hist_list = []
+    for s in range(n_seeds):
+        metrics, hist_df = evaluate_single_seed(seed=s)
+        all_runs.append(metrics)
+        hist_list.append(hist_df)
+
+    rows = []
+    for sys_name in ["Baseline", "TrustChain (Audit Only)", "TrustChain (Audit + Feedback)"]:
+        accs = [r[sys_name]["accuracy"] for r in all_runs]
+        briers = [r[sys_name]["brier"] for r in all_runs]
+        eces = [r[sys_name]["ece"] for r in all_runs]
+        attrs = [r[sys_name]["attr_acc"] for r in all_runs]
+        cov = np.mean([r[sys_name]["coverage"] for r in all_runs])
+        rows.append({
+            "System (Matched Holdout)": sys_name,
+            "Coverage": f"{cov:.1%}",
+            "Accuracy (↑)": f"{np.mean(accs):.1%} ± {np.std(accs):.1%}",
+            "Brier (↓)": f"{np.mean(briers):.3f} ± {np.std(briers):.3f}",
+            "ECE (↓)": f"{np.mean(eces):.3f} ± {np.std(eces):.3f}",
+            "Counterfactual Attr (↑)": f"{np.mean(attrs):.1%} ± {np.std(attrs):.1%}",
         })
 
-    results_df = pd.DataFrame(summary_rows)
-    history_df = pd.DataFrame(feedback_history)
-    return results_df, history_df
+    mean_hist = sum(hist_list) / len(hist_list)
+    return pd.DataFrame(rows), mean_hist
 
 
 if __name__ == "__main__":
-    results, hist = run_benchmark()
-    print("\n=== TrustChain Benchmark Results ===")
-    print(results.to_string(index=False))
+    summary_df, mean_hist = run_multi_seed_benchmark(n_seeds=20)
+    print("\n=== TrustChain 20-Seed Out-of-Sample Benchmark (Matched Holdout) ===")
+    print(summary_df.to_string(index=False))
 
     plt.figure(figsize=(9, 4.5))
-    for col in hist.columns:
-        plt.plot(hist.index, hist[col], label=col, linewidth=2)
-    plt.title("Bayesian Source Reliability Over 300 Streaming Loan Decisions")
-    plt.xlabel("Processed Loan Applications")
-    plt.ylabel("Learned Reliability Beta(α / (α + β))")
-    plt.ylim(0.2, 1.0)
+    for col in mean_hist.columns:
+        plt.plot(mean_hist.index + 1, mean_hist[col], label=col, linewidth=2.2)
+    plt.axhline(0.50, color="gray", linestyle="--", linewidth=1, label="Initial Prior = 0.50")
+    plt.title("Mean Learned Source Reliability Across 20 Seeds (Likelihood-Ratio Updates)")
+    plt.xlabel("Processed Applications (Warmup + Delayed REFER Feedback)")
+    plt.ylabel("Posterior Reliability α / (α + β)")
+    plt.ylim(0.2, 0.95)
     plt.legend()
     plt.grid(alpha=0.3)
     plt.tight_layout()

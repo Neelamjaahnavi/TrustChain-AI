@@ -3,23 +3,22 @@ from core.schemas import DecisionTrace
 from core.redaction import redact_application
 from core.evidence import extract_evidence_and_checks
 from core.policy import evaluate_policies
-
-FIELD_WEIGHTS = {
-    "credit_score": 1.3,
-    "dti_ratio": 1.4,
-    "verified_income": 1.1,
-    "employment_years": 0.7,
-    "declared_income": 1.0,
-}
+from core.feedback import OutcomeCalibrator, compute_risk_from_evidence
 
 APPROVAL_RISK_THRESHOLD = 0.48
 
 
 class TrustChainEngine:
-    def __init__(self, use_policies: bool = True):
+    def __init__(self, use_policies: bool = True, calibrator: OutcomeCalibrator | None = None):
         self.use_policies = use_policies
+        self.calibrator = calibrator or OutcomeCalibrator()
 
-    def decide(self, raw_app: dict, reliabilities: dict[str, float]) -> DecisionTrace:
+    def decide(
+        self,
+        raw_app: dict,
+        reliabilities: dict[str, float],
+        prev_hash: str = "GENESIS",
+    ) -> DecisionTrace:
         reasoning: list[str] = []
 
         # Step 1: PII Redaction
@@ -33,25 +32,15 @@ class TrustChainEngine:
             f"found {len(conflicts)} conflict(s) and {len(missing_info)} missing field(s)."
         )
 
-        # Step 3: Weighted Risk Scoring
-        # signal is in [-1 (risk), +1 (safe)]; convert weighted safety to risk_score in [0, 1]
-        weighted_safety = 0.0
-        total_weight = 0.0
-        for ev in evidence_list:
-            rel = reliabilities.get(ev.source, 0.5)
-            w = FIELD_WEIGHTS.get(ev.field, 1.0)
-            weighted_safety += rel * ev.signal * w
-            total_weight += rel * w
+        # Step 3: Source-Normalized Reliability-Weighted Risk Score
+        risk_score = compute_risk_from_evidence(evidence_list, reliabilities)
+        reasoning.append(f"Computed source-normalized risk_score={risk_score:.3f} (threshold={APPROVAL_RISK_THRESHOLD}).")
 
-        if total_weight > 0:
-            norm_safety = weighted_safety / total_weight
-            risk_score = round(float(np.clip((1.0 - norm_safety) / 2.0, 0.0, 1.0)), 4)
-        else:
-            risk_score = 0.50
+        # Step 4: Calibrated Default Probability (updates as outcomes accumulate)
+        p_default = self.calibrator.predict_default_prob(risk_score, conflicts, missing_info)
+        reasoning.append(f"Calibrated default probability p_default={p_default:.3f}.")
 
-        reasoning.append(f"Computed reliability-weighted risk_score={risk_score:.3f} (threshold={APPROVAL_RISK_THRESHOLD}).")
-
-        # Step 4: Hard Policy Checks
+        # Step 5: Hard Policy Checks
         if self.use_policies:
             policy_checks, forced_decision = evaluate_policies(dti, missing_info, conflicts)
         else:
@@ -61,16 +50,22 @@ class TrustChainEngine:
             decision = forced_decision
             reasoning.append(f"Policy override triggered -> {decision}.")
         else:
-            decision = "APPROVE" if risk_score < APPROVAL_RISK_THRESHOLD else "REJECT"
-            reasoning.append(f"Score-based decision -> {decision}.")
+            decision = "APPROVE" if p_default < APPROVAL_RISK_THRESHOLD else "REJECT"
+            reasoning.append(f"Calibrated probability decision -> {decision}.")
 
-        # Step 5: Confidence Calculation (margin from threshold minus conflict/missing penalties)
-        margin = abs(risk_score - APPROVAL_RISK_THRESHOLD) / APPROVAL_RISK_THRESHOLD
-        raw_conf = 0.50 + 0.50 * margin
-        penalty = 0.14 * len(conflicts) + 0.18 * len(missing_info)
-        confidence = round(float(np.clip(raw_conf - penalty, 0.05, 0.99)), 4)
+        # Step 6: Calibrated Decision Confidence (grounded in P(decision_correct) & source consensus)
+        mean_rel = float(np.mean([reliabilities.get(ev.source, 0.5) for ev in evidence_list])) if evidence_list else 0.5
+        if decision == "APPROVE":
+            base_conf = (1.0 - p_default) * (0.75 + 0.25 * mean_rel)
+        elif decision == "REJECT":
+            base_conf = p_default * (0.75 + 0.25 * mean_rel)
+        else:
+            # REFER reflects intentional abstention due to unresolved conflict or missing evidence
+            base_conf = 1.0 - max(p_default, 1.0 - p_default)
 
-        return DecisionTrace(
+        confidence = round(float(np.clip(base_conf, 0.05, 0.99)), 4)
+
+        trace = DecisionTrace(
             case_id=clean_app["case_id"],
             evidence_used=evidence_list,
             reasoning_path=reasoning,
@@ -78,6 +73,9 @@ class TrustChainEngine:
             missing_info=missing_info,
             policy_checks=policy_checks,
             risk_score=risk_score,
+            p_default_predicted=p_default,
             confidence=confidence,
             decision=decision,
+            reliability_snapshot=dict(reliabilities),
         )
+        return trace.seal(prev_hash=prev_hash)
