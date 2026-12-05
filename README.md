@@ -1,5 +1,9 @@
 # TrustChain AI — Selective-Prediction & Self-Auditing Decision Engine (SNH-AI-05)
 
+[![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://trustchain-ai05.streamlit.app/)
+
+**Live Interactive Demo:** https://trustchain-ai05.streamlit.app/
+
 **TrustChain AI** is a self-auditing loan underwriting engine built around **selective prediction**, **cryptographic auditability**, and **counterfactual error attribution**. Rather than acting as an overconfident black-box classifier, TrustChain estimates calibrated 90% predictive intervals via bootstrap and source-unreliability Monte Carlo draws, routes severe cross-source contradictions (`>45%`) to human review (`REFER`), reduces expected underwriting losses via confidence-gated abstention, and seals every decision, calibrator snapshot, and delayed outcome in a tamper-evident SHA-256 hash chain.
 
 ---
