@@ -8,7 +8,3 @@ scikit-learn>=1.4
 matplotlib>=3.8
 pytest>=8.0
 "@ | Out-File -Encoding utf8 requirements.txt
-
-git add requirements.txt
-git commit -m "chore: ensure clean cross-platform requirements for cloud deployment"
-git push origin main
