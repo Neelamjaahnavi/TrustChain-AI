@@ -37,7 +37,14 @@ Evaluated across **20 random seeds** (`150` warmup + `150` leak-free holdout app
 
 ### Table 1: Model, Calibration & Attribution Comparison (Matched Holdout)
 <!-- BENCHMARK_TABLE_1_START -->
-Run `python -m eval.run_eval` to populate Table 1.
+| System (Matched Holdout) | Accuracy (↑) | Brier (↓) | ECE (↓) | Conf AUROC (↑) | 90% CI Cov | Data-Error Attr (↑) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Random Attribution | n/a | n/a | n/a | n/a | n/a | 35.7% |
+| Plain Logistic Regression | 73.5% ± 4.5% | 0.181 | 0.094 | 0.675 | n/a | n/a |
+| Baseline (Equal Priors) | 73.5% ± 4.0% | 0.187 | 0.093 | 0.612 | 99.2% | 50.0% |
+| TrustChain (Audit Only) | 70.2% ± 3.7% | 0.187 | 0.093 | 0.598 | 99.2% | 50.3% |
+| TrustChain (Feedback, Unconstrained) | 73.5% ± 4.5% | 0.181 | 0.096 | 0.655 | 94.7% | 75.7% |
+| TrustChain (Policy + Feedback) | 70.5% ± 3.5% | 0.181 | 0.096 | 0.639 | 94.7% | 76.0% |
 <!-- BENCHMARK_TABLE_1_END -->
 
 *Note on Policy Constraints vs. Raw Accuracy:* Comparing **TrustChain (Feedback, Unconstrained)** against **TrustChain (Policy + Feedback)** isolates the exact accuracy cost of enforcing deterministic regulatory guardrails (`MAX_DTI_50_PCT`), which intentionally reject high-DTI applicants even when other features appear favorable.
@@ -46,12 +53,21 @@ Run `python -m eval.run_eval` to populate Table 1.
 Under asymmetric underwriting economics (`False Approval = $5,000`, `False Rejection = $800`, `Manual Review of Abstained Loan = $150`):
 
 <!-- BENCHMARK_TABLE_2_START -->
-Run `python -m eval.run_eval` to populate Table 2.
+| Confidence Tier | Effective Coverage | Accuracy (↑) | False Approval Rate (↓) | Net Loss / Loan (incl. $150 Review) |
+| --- | --- | --- | --- | --- |
+| 100% Auto-Decided (All Non-REFER) | 90% | 70.5% | 12.0% | $682 |
+| Top 75% Most Confident | 68% | 74.5% | 12.3% | $535 |
+| Top 50% Most Confident | 45% | 78.4% | 11.8% | $384 |
+| Top 25% Most Confident | 22% | 84.4% | 10.4% | $243 |
 <!-- BENCHMARK_TABLE_2_END -->
 
 ### Table 3: Per-Seed 3-Way Error Taxonomy Breakdown
 <!-- BENCHMARK_TABLE_3_START -->
-Run `python -m eval.run_eval` to populate Table 3.
+| Error Category | Mean Errors / Seed (out of ~135 non-REFER) | Share of Total Errors |
+| --- | --- | --- |
+| DATA_CORRUPTION | 26.5 | 74.3% |
+| MODEL_THRESHOLD_ERROR | 1.6 | 4.3% |
+| IRREDUCIBLE_NOISE | 7.6 | 21.3% |
 <!-- BENCHMARK_TABLE_3_END -->
 
 ![Reliability Trajectories and Risk-Coverage Curve](reliability_curves.png)

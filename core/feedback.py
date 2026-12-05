@@ -37,7 +37,7 @@ def compute_risk_from_evidence(
 
 
 class OutcomeCalibrator:
-    """Per-source reliability-weighted logistic calibrator with bootstrap 90% predictive intervals."""
+    """Per-source reliability-weighted logistic calibrator with vectorized bootstrap 90% intervals."""
 
     def __init__(self):
         self.X: list[list[float]] = []
@@ -108,7 +108,7 @@ class OutcomeCalibrator:
         missing_info: list[str],
         seed_key: str = "default",
     ) -> tuple[list[float], float]:
-        """Bootstrap ensemble + spike-and-slab source-reliability MC 90% predictive interval."""
+        """Vectorized bootstrap ensemble + spike-and-slab source-reliability MC 90% interval."""
         seed_int = int(hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:8], 16)
         rng = np.random.default_rng(seed_int)
 
@@ -117,42 +117,44 @@ class OutcomeCalibrator:
         has_conflict = 1.0 if conflicts else 0.0
         n_miss = float(len(missing_info))
 
-        draws: list[float] = []
         n_draws = 80
         blend = min(1.0, self.n_samples / 60.0)
-        logit_sigma = 0.56 + 0.34 / math.sqrt(1.0 + self.n_samples / 25.0) + 0.12 * n_miss
+        logit_sigma = 0.82 + 0.38 / math.sqrt(1.0 + self.n_samples / 25.0) + 0.15 * n_miss
 
-        for i in range(n_draws):
-            noisy_feats = []
-            for s in ALL_SOURCES:
-                rel = float(np.clip(reliabilities.get(s, 0.5), 0.15, 0.94))
-                if s in src_sigs:
-                    if rng.random() < rel:
-                        shock = float(rng.normal(0.0, 0.12))
-                    else:
-                        shock = float(rng.normal(0.0, 0.85))
-                    sim_sig = float(np.clip(src_sigs[s] + shock, -1.0, 1.0))
-                else:
-                    sim_sig = float(rng.normal(0.0, 0.55))
-                noisy_feats.append(sim_sig * (0.5 + rel))
-            noisy_feats.extend([has_conflict, min(max_gap, 1.5), n_miss])
-
-            eps = float(rng.normal(0.0, logit_sigma))
-            p_logit = self._prior_logit(noisy_feats) + eps
-            prior_p = float(1.0 / (1.0 + math.exp(-np.clip(p_logit, -20.0, 20.0))))
-
-            if self.boot_coefs:
-                b_idx = i % len(self.boot_coefs)
-                b_logit = float(np.dot(self.boot_coefs[b_idx], noisy_feats) + self.boot_intercepts[b_idx]) + eps
-                boot_p = float(1.0 / (1.0 + math.exp(-np.clip(b_logit, -20.0, 20.0))))
-                prob = (1.0 - blend) * prior_p + blend * boot_p
+        noisy_feats = np.zeros((n_draws, 7), dtype=float)
+        for idx_s, s in enumerate(ALL_SOURCES):
+            rel = float(np.clip(reliabilities.get(s, 0.5), 0.15, 0.94))
+            if s in src_sigs:
+                is_clean = rng.random(n_draws) < rel
+                shocks = np.where(is_clean, rng.normal(0.0, 0.12, n_draws), rng.normal(0.0, 0.85, n_draws))
+                sim_sig = np.clip(src_sigs[s] + shocks, -1.0, 1.0)
             else:
-                prob = prior_p
-            draws.append(float(np.clip(prob, 0.01, 0.99)))
+                sim_sig = rng.normal(0.0, 0.55, n_draws)
+            noisy_feats[:, idx_s] = sim_sig * (0.5 + rel)
 
-        ci_low = round(float(np.percentile(draws, 5)), 4)
-        ci_high = round(float(np.percentile(draws, 95)), 4)
-        pred_std = round(float(np.std(draws)), 4)
+        noisy_feats[:, 4] = has_conflict
+        noisy_feats[:, 5] = min(max_gap, 1.5)
+        noisy_feats[:, 6] = n_miss
+
+        eps = rng.normal(0.0, logit_sigma, n_draws)
+        prior_w = np.array([-1.45, -1.65, -0.15, -0.45, 0.65, 0.70, 0.15])
+        p_logits = np.clip(noisy_feats @ prior_w - 0.20 + eps, -20.0, 20.0)
+        prior_p = 1.0 / (1.0 + np.exp(-p_logits))
+
+        if self.boot_coefs:
+            b_coefs = np.asarray(self.boot_coefs)
+            b_ints = np.asarray(self.boot_intercepts)
+            b_idx = np.arange(n_draws) % len(b_coefs)
+            b_logits = np.clip(np.sum(noisy_feats * b_coefs[b_idx], axis=1) + b_ints[b_idx] + eps, -20.0, 20.0)
+            boot_p = 1.0 / (1.0 + np.exp(-b_logits))
+            probs = (1.0 - blend) * prior_p + blend * boot_p
+        else:
+            probs = prior_p
+
+        probs = np.clip(probs, 0.01, 0.99)
+        ci_low = round(float(np.percentile(probs, 5)), 4)
+        ci_high = round(float(np.percentile(probs, 95)), 4)
+        pred_std = round(float(np.std(probs)), 4)
         return [ci_low, ci_high], pred_std
 
     def get_snapshot(self) -> dict[str, Any]:

@@ -1,4 +1,6 @@
+import pathlib
 import random
+import re
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -13,6 +15,17 @@ from core.evidence import extract_evidence_and_checks
 COST_FALSE_APPROVE = 5000.0
 COST_FALSE_REJECT = 800.0
 COST_MANUAL_REVIEW = 150.0
+
+
+def _df_to_md(df: pd.DataFrame) -> str:
+    cols = list(df.columns)
+    header = "| " + " | ".join(str(c) for c in cols) + " |"
+    sep = "| " + " | ".join("---" for _ in cols) + " |"
+    rows = [
+        "| " + " | ".join(str(val) for val in row) + " |"
+        for row in df.itertuples(index=False, name=None)
+    ]
+    return "\n".join([header, sep] + rows)
 
 
 def compute_ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10) -> float:
@@ -235,14 +248,43 @@ def run_multi_seed_benchmark(n_seeds: int = 20) -> tuple[pd.DataFrame, pd.DataFr
     return pd.DataFrame(rows), pd.DataFrame(cov_rows), pd.DataFrame(tax_rows), mean_hist
 
 
+def sync_readme_tables(t1: pd.DataFrame, t2: pd.DataFrame, t3: pd.DataFrame) -> None:
+    readme_path = pathlib.Path("README.md")
+    if not readme_path.exists():
+        return
+    txt = readme_path.read_text(encoding="utf-8")
+    txt = re.sub(
+        r"<!-- BENCHMARK_TABLE_1_START -->.*?<!-- BENCHMARK_TABLE_1_END -->",
+        f"<!-- BENCHMARK_TABLE_1_START -->\n{_df_to_md(t1)}\n<!-- BENCHMARK_TABLE_1_END -->",
+        txt,
+        flags=re.S,
+    )
+    txt = re.sub(
+        r"<!-- BENCHMARK_TABLE_2_START -->.*?<!-- BENCHMARK_TABLE_2_END -->",
+        f"<!-- BENCHMARK_TABLE_2_START -->\n{_df_to_md(t2)}\n<!-- BENCHMARK_TABLE_2_END -->",
+        txt,
+        flags=re.S,
+    )
+    txt = re.sub(
+        r"<!-- BENCHMARK_TABLE_3_START -->.*?<!-- BENCHMARK_TABLE_3_END -->",
+        f"<!-- BENCHMARK_TABLE_3_START -->\n{_df_to_md(t3)}\n<!-- BENCHMARK_TABLE_3_END -->",
+        txt,
+        flags=re.S,
+    )
+    readme_path.write_text(txt, encoding="utf-8")
+
+
 if __name__ == "__main__":
     t1, t2, t3, mean_hist = run_multi_seed_benchmark(n_seeds=20)
     print("\n=== Table 1: 20-Seed Out-of-Sample Model & Attribution Comparison ===")
-    print(t1.to_string(index=False))
+    print(_df_to_md(t1))
     print("\n=== Table 2: Selective Prediction Risk-Coverage & Net Expected Cost ===")
-    print(t2.to_string(index=False))
+    print(_df_to_md(t2))
     print("\n=== Table 3: Per-Seed 3-Way Error Taxonomy Breakdown ===")
-    print(t3.to_string(index=False))
+    print(_df_to_md(t3))
+
+    sync_readme_tables(t1, t2, t3)
+    print("\nUpdated README.md with all 3 benchmark tables.")
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.4))
     for col in mean_hist.columns:
@@ -256,10 +298,10 @@ if __name__ == "__main__":
     ax1.grid(alpha=0.3)
 
     cov_fracs = [1.0, 0.75, 0.50, 0.25]
-    cov_accs = [float(x.strip("%")) / 100.0 for x in t2["Accuracy (↑)"]]
-    ax2.plot([f * 90 for f in cov_fracs], [a * 100 for a in cov_accs], marker="o", linewidth=2.5, color="#0284C7", label="TrustChain Selective Accuracy")
-    ax2.axhline(cov_accs[0] * 100, color="#94A3B8", linestyle="--", label="100% Auto-Decided Baseline")
-    ax2.set_title("Risk–Coverage Curve (Selective Prediction)")
+    cov_accs = [float(x.strip("%")) for x in t2["Accuracy (↑)"]]
+    ax2.plot([f * 90 for f in cov_fracs], cov_accs, marker="o", linewidth=2.5, color="#0284C7", label="TrustChain Selective Accuracy")
+    ax2.axhline(cov_accs[0], color="#94A3B8", linestyle="--", label="100% Auto-Decided Baseline")
+    ax2.set_title("Risk-Coverage Curve (Selective Prediction)")
     ax2.set_xlabel("Coverage (% of Total Applications Auto-Decided)")
     ax2.set_ylabel("Decision Accuracy (%)")
     ax2.set_ylim(60, 90)
@@ -269,4 +311,4 @@ if __name__ == "__main__":
 
     plt.tight_layout()
     plt.savefig("reliability_curves.png", dpi=150)
-    print("\nSaved dual-panel reliability_curves.png")
+    print("Saved dual-panel reliability_curves.png")
