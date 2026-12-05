@@ -155,14 +155,14 @@ with st.sidebar:
     st.markdown("#### ⚡ Demo Scenarios")
     b1, b2 = st.columns(2)
     with b1:
-        if st.button("✅ Clean Approve", use_container_width=True):
+        if st.button("✅ Approve", use_container_width=True):
             st.session_state.selected_case_id = find_preset_case("approve")
-        if st.button("⚠️ Severe Conflict", use_container_width=True):
+        if st.button("⚠️ Conflict", use_container_width=True):
             st.session_state.selected_case_id = find_preset_case("conflict")
     with b2:
-        if st.button("📊 Mod. Conflict", use_container_width=True):
+        if st.button("📊 Moderate", use_container_width=True):
             st.session_state.selected_case_id = find_preset_case("moderate")
-        if st.button("🕵️ Default Trap", use_container_width=True):
+        if st.button("🕵️ Trap", use_container_width=True):
             st.session_state.selected_case_id = find_preset_case("trap")
     if st.button("🚫 High-DTI Policy Reject", use_container_width=True):
         st.session_state.selected_case_id = find_preset_case("reject")
