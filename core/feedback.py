@@ -108,7 +108,7 @@ class OutcomeCalibrator:
         missing_info: list[str],
         seed_key: str = "default",
     ) -> tuple[list[float], float]:
-        """Bootstrap ensemble + source-unreliability Monte Carlo 90% interval."""
+        """Bootstrap ensemble + spike-and-slab source-reliability MC 90% predictive interval."""
         seed_int = int(hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:8], 16)
         rng = np.random.default_rng(seed_int)
 
@@ -118,27 +118,32 @@ class OutcomeCalibrator:
         n_miss = float(len(missing_info))
 
         draws: list[float] = []
-        n_draws = 60
+        n_draws = 80
         blend = min(1.0, self.n_samples / 60.0)
+        logit_sigma = 0.56 + 0.34 / math.sqrt(1.0 + self.n_samples / 25.0) + 0.12 * n_miss
 
         for i in range(n_draws):
             noisy_feats = []
             for s in ALL_SOURCES:
-                rel = reliabilities.get(s, 0.5)
+                rel = float(np.clip(reliabilities.get(s, 0.5), 0.15, 0.94))
                 if s in src_sigs:
-                    noise_std = 0.44 * (1.0 - rel) + 0.08
-                    sim_sig = float(np.clip(src_sigs[s] + rng.normal(0.0, noise_std), -1.0, 1.0))
+                    if rng.random() < rel:
+                        shock = float(rng.normal(0.0, 0.12))
+                    else:
+                        shock = float(rng.normal(0.0, 0.85))
+                    sim_sig = float(np.clip(src_sigs[s] + shock, -1.0, 1.0))
                 else:
-                    sim_sig = float(rng.normal(0.0, 0.45))
+                    sim_sig = float(rng.normal(0.0, 0.55))
                 noisy_feats.append(sim_sig * (0.5 + rel))
             noisy_feats.extend([has_conflict, min(max_gap, 1.5), n_miss])
 
-            p_logit = self._prior_logit(noisy_feats) + float(rng.normal(0.0, 0.35 * (1.0 - blend)))
+            eps = float(rng.normal(0.0, logit_sigma))
+            p_logit = self._prior_logit(noisy_feats) + eps
             prior_p = float(1.0 / (1.0 + math.exp(-np.clip(p_logit, -20.0, 20.0))))
 
             if self.boot_coefs:
                 b_idx = i % len(self.boot_coefs)
-                b_logit = float(np.dot(self.boot_coefs[b_idx], noisy_feats) + self.boot_intercepts[b_idx])
+                b_logit = float(np.dot(self.boot_coefs[b_idx], noisy_feats) + self.boot_intercepts[b_idx]) + eps
                 boot_p = float(1.0 / (1.0 + math.exp(-np.clip(b_logit, -20.0, 20.0))))
                 prob = (1.0 - blend) * prior_p + blend * boot_p
             else:
@@ -194,7 +199,6 @@ class OutcomeCalibrator:
             self.coef = clf.coef_[0].tolist()
             self.intercept = float(clf.intercept_[0])
 
-            # Fit 20 deterministic bootstrap replicates for predictive intervals
             rng = np.random.default_rng(1000 + self.n_samples)
             b_coefs: list[list[float]] = []
             b_ints: list[float] = []
@@ -309,7 +313,11 @@ class ReliabilityTracker:
 
         # Tightened 3-Way Error Taxonomy
         has_conflict = len(trace.conflicts) > 0
-        if any_flipped or (has_conflict and max_raw_shift >= 0.06) or max_raw_shift >= 0.14:
+        untrusted_driver = any(
+            pre_truth.get(src, 0.5) < 0.45 and info["raw_shift"] >= 0.05
+            for src, info in cf_impacts.items()
+        )
+        if any_flipped or untrusted_driver or (has_conflict and max_raw_shift >= 0.06) or max_raw_shift >= 0.14:
             error_category = "DATA_CORRUPTION"
         elif 0.38 <= trace.p_default_predicted <= 0.58:
             error_category = "MODEL_THRESHOLD_ERROR"

@@ -1,6 +1,5 @@
-
 # FROZEN SIMULATOR (v4) — Parameters locked so benchmark revisions remain strictly comparable.
-# import copy
+import copy
 import random
 from datetime import datetime, timedelta
 import numpy as np
