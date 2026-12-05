@@ -145,8 +145,13 @@ class TrustChainEngine:
         """Deterministically replays a trace using its stored calibrator & reliability snapshots."""
         if not trace.sanitized_inputs:
             return False
-        snap_calibrator = OutcomeCalibrator.from_snapshot(trace.calibrator_snapshot)
-        replay_engine = TrustChainEngine(use_policies=self.use_policies, calibrator=snap_calibrator)
+        replay_tracker = ReliabilityTracker()
+        replay_tracker.truthfulness = dict(trace.truthfulness_snapshot)
+        replay_tracker.predictiveness = dict(trace.predictiveness_snapshot)
+        replay_tracker.reliability = dict(trace.reliability_snapshot)
+        replay_tracker.calibrator = OutcomeCalibrator.from_snapshot(trace.calibrator_snapshot)
+
+        replay_engine = TrustChainEngine(use_policies=self.use_policies, tracker=replay_tracker)
         replayed = replay_engine.decide(
             trace.sanitized_inputs,
             trace.reliability_snapshot,
