@@ -1,6 +1,6 @@
 # TrustChain AI — Selective-Prediction & Self-Auditing Decision Engine (SNH-AI-05)
 
-**TrustChain AI** is a self-auditing loan underwriting engine built around **selective prediction**, **cryptographic auditability**, and **counterfactual error attribution**. Rather than acting as an overconfident black-box classifier, TrustChain estimates calibrated uncertainty intervals, routes severe cross-source contradictions to human review (`REFER`), abstains when uncertain to slash false-approval losses, and seals every decision and delayed outcome in a tamper-evident SHA-256 hash chain.
+**TrustChain AI** is a self-auditing loan underwriting engine built around **selective prediction**, **cryptographic auditability**, and **counterfactual error attribution**. Rather than acting as an overconfident black-box classifier, TrustChain estimates calibrated 90% predictive intervals via bootstrap and source-unreliability Monte Carlo draws, routes severe cross-source contradictions (`>45%`) to human review (`REFER`), reduces expected underwriting losses via confidence-gated abstention, and seals every decision, calibrator snapshot, and delayed outcome in a tamper-evident SHA-256 hash chain.
 
 ---
 
@@ -10,46 +10,55 @@
 Raw Application
       │
       ▼
-1. Zero-Trust PII Shield    ──► Redacts name, SSN, email; snapshots sanitized_inputs for replay
+1. Zero-Trust PII Shield     ──► Redacts name, SSN, email; stores sanitized_inputs for replay
       │
       ▼
-2. Provenance & Conflicts   ──► Attaches doc_id + SHA-256 doc_hash; scores moderate inflation
-      │                         (14%–45%) as a risk feature; flags severe (>45%) conflicts
+2. Provenance & Conflicts    ──► Attaches doc_id + SHA-256 doc_hash; scores moderate inflation
+      │                          (14%–45%) as a risk feature; flags severe (>45%) conflicts
       ▼
-3. Uncertainty & Sensitivity──► Computes 90% P(default) interval, info-value hints & flip test
+3. Calibrated 90% Interval   ──► Bootstrap + reliability-noise MC 90% P(default) interval,
+      │                          quantitative info-value hints & single-source flip test
+      ▼
+4. Policy Constraints        ──► Hard gates: DTI > 50% → REJECT; Severe Conflict/Missing → REFER
       │
       ▼
-4. Policy Constraints       ──► Hard gates: DTI > 50% → REJECT; Severe Conflict/Missing → REFER
-      │
+5. Per-Source Platt Model    ──► Reliability-weighted logistic calibrator + calibrator_snapshot
+      │                          sealed in canonical SHA-256 DecisionTrace
       ▼
-5. Per-Source Platt Model   ──► Reliability-weighted logistic calibrator + SHA-256 DecisionTrace
-      │
-      ▼
-6. Delayed Outcome & LOSO   ──► Chained OutcomeEvent + non-circular Truthfulness/Predictiveness
-                                + 3-Way Counterfactual Error Taxonomy (Data / Threshold / Noise)
+6. Delayed Outcome & LOSO    ──► Chained OutcomeEvent + non-circular Truthfulness/Predictiveness
+                                 + Tightened 3-Way Counterfactual Error Taxonomy
 ```
 
 ---
 
 ## 20-Seed Out-of-Sample Evaluation (`eval/run_eval.py`)
 
-Evaluated across **20 random seeds** (`150` warmup + `150` leak-free holdout applications per seed) on **matched coverage**, alongside **selective prediction risk–coverage** under asymmetric underwriting costs (`False Approval = $5,000`, `False Rejection = $800`):
+Evaluated across **20 random seeds** (`150` warmup + `150` leak-free holdout applications per seed) on the **frozen v4 simulator** (`data/simulator.py`) using **matched coverage** (identical non-REFER holdout subset):
 
-### Table 1: Model & Attribution Comparison (Matched Holdout)
+### Table 1: Model, Calibration & Attribution Comparison (Matched Holdout)
 <!-- BENCHMARK_TABLE_1_START -->
 Run `python -m eval.run_eval` to populate Table 1.
 <!-- BENCHMARK_TABLE_1_END -->
 
-### Table 2: Selective Prediction Risk–Coverage & Expected Loss
+*Note on Policy Constraints vs. Raw Accuracy:* Comparing **TrustChain (Feedback, Unconstrained)** against **TrustChain (Policy + Feedback)** isolates the exact accuracy cost of enforcing deterministic regulatory guardrails (`MAX_DTI_50_PCT`), which intentionally reject high-DTI applicants even when other features appear favorable.
+
+### Table 2: Selective Prediction Risk–Coverage & Net Expected Loss
+Under asymmetric underwriting economics (`False Approval = $5,000`, `False Rejection = $800`, `Manual Review of Abstained Loan = $150`):
+
 <!-- BENCHMARK_TABLE_2_START -->
 Run `python -m eval.run_eval` to populate Table 2.
 <!-- BENCHMARK_TABLE_2_END -->
 
+### Table 3: Per-Seed 3-Way Error Taxonomy Breakdown
+<!-- BENCHMARK_TABLE_3_START -->
+Run `python -m eval.run_eval` to populate Table 3.
+<!-- BENCHMARK_TABLE_3_END -->
+
 ![Reliability Trajectories and Risk-Coverage Curve](reliability_curves.png)
 
-### Honest Limitations & Failure Modes
-* **Intrinsic Aleatoric Noise Floor:** Because synthetic default outcomes are drawn probabilistically from a latent logistic risk model (~27% Bayes error floor), single-case outcomes retain irreducible randomness that no feature engineering can eliminate—which is why selective abstention (`Top-50%` confidence tier) and explicit 3-way error classification (`IRREDUCIBLE_NOISE` vs. `DATA_CORRUPTION`) are essential.
-* **Post-Loan Audit Coverage:** Non-circular truthfulness updates rely on delayed post-loan verification audits (~55% audit rate); sources rarely audited converge more slowly toward their true reliability.
+### Key Assumptions & Honest Limitations
+* **Post-Loan Audit Assumption (~55% Rate):** Non-circular truthfulness weights learn from delayed post-loan verification audits generated on ~55% of resolved outcomes; sources rarely audited converge more slowly toward their true reliability.
+* **Intrinsic Aleatoric Noise Floor:** Synthetic default outcomes are drawn probabilistically from a latent logistic risk model (~27% Bayes error floor), meaning single-case outcomes retain irreducible randomness (`IRREDUCIBLE_NOISE`) that selective abstention mitigates at the portfolio level.
 
 ---
 
@@ -68,10 +77,10 @@ python -m venv venv
 # 3. Install direct dependencies
 pip install -r requirements.txt
 
-# 4. Run the 11-test verification suite
+# 4. Run the 13-test verification suite
 pytest -v
 
-# 5. Run the 7-act scripted demo & tamper-detection walkthrough
+# 5. Run the 5-act scripted demo & tamper-detection walkthrough
 python demo_story.py
 
 # 6. Run the 20-seed benchmark & regenerate reliability_curves.png

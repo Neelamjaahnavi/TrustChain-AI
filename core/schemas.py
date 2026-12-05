@@ -39,6 +39,7 @@ class DecisionTrace(BaseModel):
     reliability_snapshot: dict[str, float] = Field(default_factory=dict)
     truthfulness_snapshot: dict[str, float] = Field(default_factory=dict)
     predictiveness_snapshot: dict[str, float] = Field(default_factory=dict)
+    calibrator_snapshot: dict[str, Any] = Field(default_factory=dict)
     # 7. Post-Decision Outcome & Attribution
     outcome: str | None = None
     error_attribution: dict[str, Any] | None = None

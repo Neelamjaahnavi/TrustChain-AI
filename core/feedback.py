@@ -1,3 +1,5 @@
+import hashlib
+import json
 import math
 from typing import Any
 import numpy as np
@@ -35,12 +37,16 @@ def compute_risk_from_evidence(
 
 
 class OutcomeCalibrator:
-    """Per-source reliability-weighted logistic calibrator closing the black-box accuracy gap."""
+    """Per-source reliability-weighted logistic calibrator with bootstrap 90% predictive intervals."""
 
     def __init__(self):
         self.X: list[list[float]] = []
         self.y: list[int] = []
-        self.model: LogisticRegression | None = None
+        self.n_samples: int = 0
+        self.coef: list[float] | None = None
+        self.intercept: float | None = None
+        self.boot_coefs: list[list[float]] = []
+        self.boot_intercepts: list[float] = []
 
     @staticmethod
     def featurize(
@@ -51,7 +57,6 @@ class OutcomeCalibrator:
         excluded_source: str | None = None,
     ) -> list[float]:
         src_sigs = aggregate_source_signals(evidence_used, excluded_source=excluded_source)
-        # Reliability-weighted source signals (0.0 if missing/excluded)
         weighted_feats = [
             src_sigs.get(s, 0.0) * (0.5 + reliabilities.get(s, 0.5))
             for s in ALL_SOURCES
@@ -59,6 +64,30 @@ class OutcomeCalibrator:
         max_gap = max((c.get("discrepancy_pct", 0.0) / 100.0 for c in conflicts), default=0.0)
         has_conflict = 1.0 if conflicts else 0.0
         return weighted_feats + [has_conflict, min(max_gap, 1.5), float(len(missing_info))]
+
+    @staticmethod
+    def _prior_logit(feats: list[float]) -> float:
+        return (
+            -1.45 * feats[0]
+            - 1.65 * feats[1]
+            - 0.15 * feats[2]
+            - 0.45 * feats[3]
+            + 0.65 * feats[4]
+            + 0.70 * feats[5]
+            + 0.15 * feats[6]
+            - 0.20
+        )
+
+    def _predict_from_feats(self, feats: list[float]) -> float:
+        prior_prob = float(1.0 / (1.0 + math.exp(-self._prior_logit(feats))))
+        if self.coef is None or self.intercept is None:
+            return round(float(np.clip(prior_prob, 0.02, 0.98)), 4)
+
+        logit = float(np.dot(self.coef, feats) + self.intercept)
+        learned_prob = float(1.0 / (1.0 + math.exp(-np.clip(logit, -20.0, 20.0))))
+        blend = min(1.0, self.n_samples / 60.0)
+        prob = (1.0 - blend) * prior_prob + blend * learned_prob
+        return round(float(np.clip(prob, 0.02, 0.98)), 4)
 
     def predict_default_prob(
         self,
@@ -69,26 +98,81 @@ class OutcomeCalibrator:
         excluded_source: str | None = None,
     ) -> float:
         feats = self.featurize(evidence_used, reliabilities, conflicts, missing_info, excluded_source)
-        # Domain-informed prior weights: bureau (-1.45), bank (-1.65), employer (-0.15), stated (-0.45)
-        prior_logit = (
-            -1.45 * feats[0]
-            - 1.65 * feats[1]
-            - 0.15 * feats[2]
-            - 0.45 * feats[3]
-            + 0.65 * feats[4]
-            + 0.70 * feats[5]
-            + 0.15 * feats[6]
-            - 0.20
-        )
-        prior_prob = float(1.0 / (1.0 + math.exp(-prior_logit)))
+        return self._predict_from_feats(feats)
 
-        if self.model is None:
-            return round(float(np.clip(prior_prob, 0.02, 0.98)), 4)
+    def predict_interval_90(
+        self,
+        evidence_used: list[Evidence],
+        reliabilities: dict[str, float],
+        conflicts: list[dict],
+        missing_info: list[str],
+        seed_key: str = "default",
+    ) -> tuple[list[float], float]:
+        """Bootstrap ensemble + source-unreliability Monte Carlo 90% interval."""
+        seed_int = int(hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:8], 16)
+        rng = np.random.default_rng(seed_int)
 
-        learned_prob = float(self.model.predict_proba([feats])[0][1])
-        blend = min(1.0, len(self.y) / 60.0)
-        prob = (1.0 - blend) * prior_prob + blend * learned_prob
-        return round(float(np.clip(prob, 0.02, 0.98)), 4)
+        src_sigs = aggregate_source_signals(evidence_used)
+        max_gap = max((c.get("discrepancy_pct", 0.0) / 100.0 for c in conflicts), default=0.0)
+        has_conflict = 1.0 if conflicts else 0.0
+        n_miss = float(len(missing_info))
+
+        draws: list[float] = []
+        n_draws = 60
+        blend = min(1.0, self.n_samples / 60.0)
+
+        for i in range(n_draws):
+            noisy_feats = []
+            for s in ALL_SOURCES:
+                rel = reliabilities.get(s, 0.5)
+                if s in src_sigs:
+                    noise_std = 0.44 * (1.0 - rel) + 0.08
+                    sim_sig = float(np.clip(src_sigs[s] + rng.normal(0.0, noise_std), -1.0, 1.0))
+                else:
+                    sim_sig = float(rng.normal(0.0, 0.45))
+                noisy_feats.append(sim_sig * (0.5 + rel))
+            noisy_feats.extend([has_conflict, min(max_gap, 1.5), n_miss])
+
+            p_logit = self._prior_logit(noisy_feats) + float(rng.normal(0.0, 0.35 * (1.0 - blend)))
+            prior_p = float(1.0 / (1.0 + math.exp(-np.clip(p_logit, -20.0, 20.0))))
+
+            if self.boot_coefs:
+                b_idx = i % len(self.boot_coefs)
+                b_logit = float(np.dot(self.boot_coefs[b_idx], noisy_feats) + self.boot_intercepts[b_idx])
+                boot_p = float(1.0 / (1.0 + math.exp(-np.clip(b_logit, -20.0, 20.0))))
+                prob = (1.0 - blend) * prior_p + blend * boot_p
+            else:
+                prob = prior_p
+            draws.append(float(np.clip(prob, 0.01, 0.99)))
+
+        ci_low = round(float(np.percentile(draws, 5)), 4)
+        ci_high = round(float(np.percentile(draws, 95)), 4)
+        pred_std = round(float(np.std(draws)), 4)
+        return [ci_low, ci_high], pred_std
+
+    def get_snapshot(self) -> dict[str, Any]:
+        snap: dict[str, Any] = {
+            "n_samples": self.n_samples,
+            "coef": [round(float(x), 6) for x in self.coef] if self.coef is not None else None,
+            "intercept": round(float(self.intercept), 6) if self.intercept is not None else None,
+            "boot_coefs": [[round(float(v), 6) for v in row] for row in self.boot_coefs],
+            "boot_intercepts": [round(float(v), 6) for v in self.boot_intercepts],
+        }
+        canonical = json.dumps(snap, sort_keys=True, separators=(",", ":"))
+        snap["model_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        return snap
+
+    @classmethod
+    def from_snapshot(cls, snap: dict[str, Any]) -> "OutcomeCalibrator":
+        inst = cls()
+        if not snap:
+            return inst
+        inst.n_samples = int(snap.get("n_samples", 0))
+        inst.coef = list(snap["coef"]) if snap.get("coef") is not None else None
+        inst.intercept = float(snap["intercept"]) if snap.get("intercept") is not None else None
+        inst.boot_coefs = [list(r) for r in snap.get("boot_coefs", [])]
+        inst.boot_intercepts = list(snap.get("boot_intercepts", []))
+        return inst
 
     def update(
         self,
@@ -100,27 +184,44 @@ class OutcomeCalibrator:
     ) -> None:
         self.X.append(self.featurize(evidence_used, reliabilities, conflicts, missing_info))
         self.y.append(0 if outcome_good else 1)
-        if len(self.y) >= 12 and len(set(self.y)) == 2 and len(self.y) % 4 == 0:
+        self.n_samples = len(self.y)
+
+        if self.n_samples >= 12 and len(set(self.y)) == 2 and self.n_samples % 4 == 0:
+            X_arr = np.array(self.X)
+            y_arr = np.array(self.y)
             clf = LogisticRegression(C=0.6)
-            clf.fit(np.array(self.X), np.array(self.y))
-            self.model = clf
+            clf.fit(X_arr, y_arr)
+            self.coef = clf.coef_[0].tolist()
+            self.intercept = float(clf.intercept_[0])
+
+            # Fit 20 deterministic bootstrap replicates for predictive intervals
+            rng = np.random.default_rng(1000 + self.n_samples)
+            b_coefs: list[list[float]] = []
+            b_ints: list[float] = []
+            for _ in range(20):
+                idx = rng.integers(0, self.n_samples, size=self.n_samples)
+                if len(set(y_arr[idx])) < 2:
+                    continue
+                b_clf = LogisticRegression(C=0.6)
+                b_clf.fit(X_arr[idx], y_arr[idx])
+                b_coefs.append(b_clf.coef_[0].tolist())
+                b_ints.append(float(b_clf.intercept_[0]))
+            if b_coefs:
+                self.boot_coefs = b_coefs
+                self.boot_intercepts = b_ints
 
 
 class ReliabilityTracker:
     def __init__(self, sources: list[str] | None = None):
         self.sources = sources or list(ALL_SOURCES)
-
-        # 1. Truthfulness Beta(alpha_t, beta_t): learned from independent post-loan audits & cross-source checks
         self.alpha_t: dict[str, float] = {s: 2.0 for s in self.sources}
         self.beta_t: dict[str, float] = {s: 2.0 for s in self.sources}
         self.truthfulness: dict[str, float] = {s: 0.5 for s in self.sources}
 
-        # 2. Predictiveness Beta(alpha_p, beta_p): outcome log-likelihood accuracy
         self.alpha_p: dict[str, float] = {s: 2.0 for s in self.sources}
         self.beta_p: dict[str, float] = {s: 2.0 for s in self.sources}
         self.predictiveness: dict[str, float] = {s: 0.5 for s in self.sources}
 
-        # Combined reliability
         self.reliability: dict[str, float] = {s: 0.5 for s in self.sources}
         self.history: list[dict] = []
         self.calibrator = OutcomeCalibrator()
@@ -141,7 +242,6 @@ class ReliabilityTracker:
         return self._recompute_combined(source)
 
     def update(self, source: str, signal: float, outcome_good: bool) -> float:
-        """Updates outcome predictiveness via log-likelihood ratio."""
         if source not in self.alpha_p:
             self.alpha_t[source] = self.beta_t[source] = 2.0
             self.alpha_p[source] = self.beta_p[source] = 2.0
@@ -163,7 +263,7 @@ class ReliabilityTracker:
         actual_outcome: str,
         approval_threshold: float = 0.48,
     ) -> dict[str, Any] | None:
-        """Read-only Truth-Weighted Counterfactual LOSO attribution + 3-way error taxonomy."""
+        """Read-only Truth-Weighted Counterfactual LOSO attribution + tightened 3-way error taxonomy."""
         outcome_good = actual_outcome == "repaid"
         wrong_approve = trace.decision == "APPROVE" and not outcome_good
         wrong_reject = trace.decision == "REJECT" and outcome_good
@@ -172,6 +272,11 @@ class ReliabilityTracker:
 
         pre_rel = dict(trace.reliability_snapshot) if trace.reliability_snapshot else dict(self.reliability)
         pre_truth = dict(trace.truthfulness_snapshot) if trace.truthfulness_snapshot else dict(self.truthfulness)
+        eval_cal = (
+            OutcomeCalibrator.from_snapshot(trace.calibrator_snapshot)
+            if trace.calibrator_snapshot
+            else self.calibrator
+        )
         src_signals = aggregate_source_signals(trace.evidence_used)
 
         cf_impacts: dict[str, dict[str, Any]] = {}
@@ -179,7 +284,7 @@ class ReliabilityTracker:
         any_flipped = False
 
         for src in src_signals:
-            cf_p = self.calibrator.predict_default_prob(
+            cf_p = eval_cal.predict_default_prob(
                 trace.evidence_used,
                 pre_rel,
                 trace.conflicts,
@@ -193,7 +298,6 @@ class ReliabilityTracker:
             if raw_shift > 0:
                 max_raw_shift = max(max_raw_shift, raw_shift)
                 any_flipped = any_flipped or flipped
-                # Weight blame inversely by source truthfulness so honest sources aren't scapegoated
                 untrust_weight = max(0.10, 1.05 - pre_truth.get(src, 0.5))
                 blame_score = raw_shift * untrust_weight
                 cf_impacts[src] = {
@@ -203,11 +307,11 @@ class ReliabilityTracker:
                     "cf_p_default": cf_p,
                 }
 
-        # 3-Way Error Taxonomy
+        # Tightened 3-Way Error Taxonomy
         has_conflict = len(trace.conflicts) > 0
-        if any_flipped or has_conflict or max_raw_shift >= 0.08:
+        if any_flipped or (has_conflict and max_raw_shift >= 0.06) or max_raw_shift >= 0.14:
             error_category = "DATA_CORRUPTION"
-        elif 0.36 <= trace.p_default_predicted <= 0.60:
+        elif 0.38 <= trace.p_default_predicted <= 0.58:
             error_category = "MODEL_THRESHOLD_ERROR"
         else:
             error_category = "IRREDUCIBLE_NOISE"
@@ -218,6 +322,7 @@ class ReliabilityTracker:
                 "error_category": error_category,
                 "error_type": "FALSE_APPROVE" if wrong_approve else "FALSE_REJECT",
                 "top_cause": None,
+                "primary_driver": None,
                 "decision_flipped_without_source": False,
                 "contribution": 0.0,
                 "source_deltas": {},
@@ -248,30 +353,25 @@ class ReliabilityTracker:
         audit_findings: dict[str, bool] | None = None,
         approval_threshold: float = 0.48,
     ) -> DecisionTrace:
-        """Updates truthfulness (from non-circular audits/consistency), predictiveness, and calibrator."""
         outcome_good = actual_outcome == "repaid"
         trace.outcome = actual_outcome
         trace.error_attribution = self.compute_attribution(trace, actual_outcome, approval_threshold)
 
-        # 1. Non-circular Truthfulness update from post-loan audit findings + independent bureau/bank checks
         if audit_findings:
             for src, is_truthful in audit_findings.items():
                 if src in self.sources:
                     self.update_truthfulness(src, corroborated=is_truthful, weight=0.85)
         else:
-            # Independent check: does credit_bureau score align with bank_statement DTI?
             ev_map = {e.id: e.signal for e in trace.evidence_used}
             if "ev_credit_score" in ev_map and "ev_dti_ratio" in ev_map:
                 consistent = (ev_map["ev_credit_score"] * ev_map["ev_dti_ratio"]) >= -0.15
                 self.update_truthfulness("credit_bureau", corroborated=consistent, weight=0.25)
                 self.update_truthfulness("bank_statement", corroborated=consistent, weight=0.25)
 
-        # 2. Predictiveness update via log-likelihood ratio
         src_signals = aggregate_source_signals(trace.evidence_used)
         for src, sig in src_signals.items():
             self.update(src, sig, outcome_good)
 
-        # 3. Calibrator update on per-source reliability-weighted features
         pre_rel = dict(trace.reliability_snapshot) if trace.reliability_snapshot else dict(self.reliability)
         self.calibrator.update(trace.evidence_used, pre_rel, trace.conflicts, trace.missing_info, outcome_good)
         self.history.append(dict(self.reliability))

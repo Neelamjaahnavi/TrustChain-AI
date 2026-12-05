@@ -1,10 +1,12 @@
 import json
+import numpy as np
 from core.redaction import redact_application
 from core.engine import TrustChainEngine
 from core.feedback import ReliabilityTracker
 from core.graph import build_evidence_graph
 from core.audit_log import HashChainedAuditLog
 from core.schemas import DecisionTrace
+from data.simulator import generate_dataset
 from eval.run_eval import evaluate_single_seed
 
 
@@ -46,9 +48,45 @@ def test_clean_approval_uncertainty_and_replay():
     assert engine.replay_decision(trace) is True
 
 
+def test_replay_remains_deterministic_after_learning():
+    cases = generate_dataset(n_cases=50, seed=11)
+    tracker = ReliabilityTracker()
+    engine = TrustChainEngine(tracker=tracker)
+
+    initial_trace = engine.decide(cases[0], tracker.reliability)
+    assert engine.replay_decision(initial_trace) is True
+
+    # Train tracker & logistic calibrator on 45 subsequent outcomes
+    for c in cases[1:46]:
+        tr = engine.decide(c, tracker.reliability)
+        tracker.process_outcome(tr, c["_true_outcome"], audit_findings=c.get("_audit_findings"))
+
+    # Replay must still reproduce the exact original verdict, probability, CI & SHA-256 hash
+    assert engine.replay_decision(initial_trace) is True
+
+
+def test_calibrated_90_ci_empirical_coverage():
+    cases = generate_dataset(n_cases=220, seed=42)
+    tracker = ReliabilityTracker()
+    engine = TrustChainEngine(tracker=tracker)
+
+    for c in cases[:100]:
+        tr = engine.decide(c, tracker.reliability)
+        tracker.process_outcome(tr, c["_true_outcome"], audit_findings=c.get("_audit_findings"))
+
+    covered = []
+    for c in cases[100:]:
+        tr = engine.decide(c, tracker.reliability)
+        low, high = tr.uncertainty["p_default_ci_90"]
+        covered.append(float(low <= c["_true_default_prob"] <= high))
+
+    empirical_cov = float(np.mean(covered))
+    assert 0.80 <= empirical_cov <= 0.98
+
+
 def test_severe_conflict_attaches_to_income_node_and_refers():
     app = _sample_app()
-    app["sources"]["stated_income"]["declared_income"] = 140000.0  # +55.6% > 45%
+    app["sources"]["stated_income"]["declared_income"] = 140000.0
     trace = TrustChainEngine().decide(app, ReliabilityTracker().reliability)
     assert len(trace.conflicts) == 1
     assert trace.conflicts[0]["severity"] == "SEVERE"
@@ -59,7 +97,7 @@ def test_severe_conflict_attaches_to_income_node_and_refers():
 
 def test_moderate_conflict_scored_as_graded_risk_feature():
     app = _sample_app()
-    app["sources"]["stated_income"]["declared_income"] = 112000.0  # +24.4% (moderate)
+    app["sources"]["stated_income"]["declared_income"] = 112000.0
     trace = TrustChainEngine().decide(app, ReliabilityTracker().reliability)
     assert trace.conflicts[0]["severity"] == "MODERATE"
     assert any(ev.id == "ev_income_discrepancy" and ev.signal < 0 for ev in trace.evidence_used)
@@ -98,9 +136,9 @@ def test_truth_weighted_loso_and_three_way_taxonomy():
     app = _sample_app()
     app["sources"]["credit_bureau"]["credit_score"] = 640
     app["sources"]["bank_statement"]["verified_income"] = 95000.0
-    app["sources"]["bank_statement"]["annual_debt"] = 38000.0  # DTI = 40%
+    app["sources"]["bank_statement"]["annual_debt"] = 38000.0
     app["sources"]["employer_letter"]["employment_years"] = 3.0
-    app["sources"]["stated_income"]["declared_income"] = 108000.0  # +13.7% sub-threshold inflation
+    app["sources"]["stated_income"]["declared_income"] = 108000.0
 
     engine = TrustChainEngine(tracker=tracker)
     trace = engine.decide(app, tracker.reliability)
@@ -152,7 +190,8 @@ def test_outcome_tampering_detected_by_verify_chain(tmp_path):
 
 
 def test_holdout_eval_is_leak_free():
-    metrics, sel_rows, hist_df = evaluate_single_seed(seed=7, n_warmup=60, n_test=60)
+    metrics, sel_rows, tax_counts, hist_df = evaluate_single_seed(seed=7, n_warmup=60, n_test=60)
     assert len(hist_df) == 60
-    assert "TrustChain (Audit + Feedback)" in metrics
+    assert "TrustChain (Policy + Feedback)" in metrics
     assert len(sel_rows) > 0
+    assert sum(tax_counts.values()) > 0
